@@ -1,0 +1,200 @@
+/* Board multi-signing (SignerListSet)
+   Puts an M-of-N signer list on a treasury wallet so no single person can move money.
+   Includes the succession step: replacing a departing member's key with a new SignerListSet,
+   which itself needs a quorum of the current signers. Production: disable the master key afterwards.
+
+   Succession and recovery (weighted signer list, defaults below):
+   - 5 board keys, weight 3 each; 3 sealed recovery keys held by independent custodians, weight 2 each; quorum 9.
+   - Normal: any 3 board members (9). Two board members alone can't (6).
+   - Three board members gone at once: 2 board + 2 recovery (10), or 1 board + 3 recovery (9), can sign a new list.
+   - Recovery custodians alone can never move money (3 × 2 = 6 < 9), and neither can 2 board + 1 recovery (8).
+   - Every board member proves they still hold their key with a heartbeat every 30 days; two missed heartbeats
+     start a replacement, which the remaining signers must complete within 7 days.
+   - Any transaction signed by a recovery key should trigger a public alert (e.g. Ledger Watch). */
+// SPDX-License-Identifier: Apache-2.0
+// Part of XRPL Building Blocks (open tools for transparent organizations on the XRP Ledger). Standalone: copy this one file.
+// Needs: npm install xrpl   (tested with xrpl 5.4.0). Works in Node 18+ and modern browsers.
+import * as xrpl from "xrpl";
+
+/** Autofill, sign, submit and wait; throws unless the result is tesSUCCESS. */
+async function submit(client, wallet, tx) {
+  const prepared = await client.autofill(tx);
+  const signed = wallet.sign(prepared);
+  const res = await client.submitAndWait(signed.tx_blob);
+  const code = res.result.meta.TransactionResult;
+  if (code !== "tesSUCCESS") throw new Error(code);
+  return res.result;
+}
+export const ASF_DISABLE_MASTER = 4;
+
+export async function setSignerList(client, treasuryWallet, signerAddresses, quorum) {
+  checkPlainQuorum(signerAddresses, quorum);
+  return (await submit(client, treasuryWallet, { TransactionType: "SignerListSet", Account: treasuryWallet.address, SignerQuorum: quorum,
+    SignerEntries: signerAddresses.map(a => ({ SignerEntry: { Account: a, SignerWeight: 1 } })) })).hash;
+}
+/** Build any transaction for the treasury, collect signatures from the given signer wallets, submit.
+    Returns { hash } on success or { refused: engine_result } when the ledger rejects the quorum. */
+export async function multisignAndSubmit(client, tx, signerWallets) {
+  const prepared = await client.autofill(tx, signerWallets.length);
+  const blob = xrpl.multisign(signerWallets.map(w => w.sign(prepared, true).tx_blob));
+  const r = await client.submit(blob);
+  if (r.result.engine_result !== "tesSUCCESS") return { refused: r.result.engine_result };
+  const h = xrpl.hashes.hashSignedTx(blob);
+  for (let i = 0; i < 20; i++) {
+    try { const t = await client.request({ command: "tx", transaction: h }); if (t.result.validated) {
+      if (t.result.meta.TransactionResult !== "tesSUCCESS") throw new Error(t.result.meta.TransactionResult); return { hash: h }; } }
+    catch (e) { if (/^te|^tec/.test(e.message)) throw e; }
+    await new Promise(r => setTimeout(r, 1000));
+  }
+  throw new Error("submitted but not yet validated: " + h);
+}
+/** Board change: current signers (a quorum) approve a new signer list. */
+/* A plain (equal-weight) list must need a majority: a quorum of 1 or 2 out of many lets one or two keys move everything. */
+const checkPlainQuorum = (n, quorum) => { if (new Set(n).size !== n.length) throw new Error("a key can't appear twice");
+  if (!(Number.isInteger(quorum) && quorum > n.length / 2 && quorum <= n.length && quorum >= 2)) throw new Error(`quorum ${quorum} of ${n.length} isn't a majority of at least 2`); };
+export async function replaceSigner(client, treasuryAddress, currentSigners, newAddresses, quorum) {
+  checkPlainQuorum(newAddresses, quorum);
+  return multisignAndSubmit(client, { TransactionType: "SignerListSet", Account: treasuryAddress, SignerQuorum: quorum,
+    SignerEntries: newAddresses.map(a => ({ SignerEntry: { Account: a, SignerWeight: 1 } })) }, currentSigners);
+}
+/** After the signer list is set: turn off the treasury's own key so only the board can move money. */
+export async function disableMasterKey(client, treasuryWallet) {
+  return (await submit(client, treasuryWallet, { TransactionType: "AccountSet", Account: treasuryWallet.address, SetFlag: ASF_DISABLE_MASTER })).hash;
+}
+
+/* ---------------- succession & recovery ---------------- */
+export const SUCCESSION_DEFAULTS = { boardWeight: 3, recoveryWeight: 2, quorum: 9, heartbeatDays: 30, missedBeforeReplace: 2, replaceWithinDays: 7 };
+
+/** Signer entries for a board plus sealed recovery keys (XRPL allows up to 32 entries). */
+export function buildSignerEntries({ board, recovery = [] }, o = SUCCESSION_DEFAULTS) {
+  const all = [...board.map(a => ({ a, w: o.boardWeight })), ...recovery.map(a => ({ a, w: o.recoveryWeight }))];
+  if (new Set(all.map(x => x.a)).size !== all.length) throw new Error("a key can't appear twice in the signer list");
+  if (all.length > 32) throw new Error("XRPL allows at most 32 signers");
+  return { SignerQuorum: o.quorum, SignerEntries: all.map(x => ({ SignerEntry: { Account: x.a, SignerWeight: x.w } })) };
+}
+/** Would these keys meet the quorum? (pure check, same math the ledger does) */
+export function canSign(signerList, presentAddresses) {
+  const present = new Set(presentAddresses);
+  const weight = signerList.SignerEntries.reduce((s, e) => s + (present.has(e.SignerEntry.Account) ? e.SignerEntry.SignerWeight : 0), 0);
+  return { weight, quorum: signerList.SignerQuorum, ok: weight >= signerList.SignerQuorum };
+}
+/** A 7-member board: 4 of 7 normally; recovery needs at least 2 board members, so 1 bribed member + all custodians can't act. */
+export const SEVEN_MEMBER_LAYOUT = { boardWeight: 3, recoveryWeight: 2, quorum: 12, heartbeatDays: 30, missedBeforeReplace: 2, replaceWithinDays: 7 };
+/** Check a layout's promises; returns every combination that breaks one.
+    boardNeeded: how many board members alone must be able to sign. minBoardForRecovery: fewest board members that,
+    with all recovery keys, may still act (1 = maximum survivability, 2 = harder to hijack). */
+export function auditLayout(o = SUCCESSION_DEFAULTS, boardN = 5, recoveryN = 3, boardNeeded = 3, minBoardForRecovery = 1) {
+  const problems = [];
+  for (let b = 0; b <= boardN; b++) for (let r = 0; r <= recoveryN; r++) {
+    const ok = b * o.boardWeight + r * o.recoveryWeight >= o.quorum;
+    if (b === 0 && ok) problems.push(`recovery keys alone can sign (${r} recovery)`);
+    if (b >= boardNeeded && !ok) problems.push(`${b} board members can't sign`);
+    if (b < boardNeeded && r === 0 && ok) problems.push(`${b} board members alone can sign`);
+    if (b < minBoardForRecovery && ok) problems.push(`${b} board members with ${r} recovery keys can sign`);
+  }
+  if (!(minBoardForRecovery * o.boardWeight + recoveryN * o.recoveryWeight >= o.quorum)) problems.push(`with ${minBoardForRecovery} board member(s) left, recovery is impossible`);
+  return problems;
+}
+/** No region may hold more than maxPerRegion keys, so one disaster can't take out a quorum. keyholders: [{address, region}] */
+export function checkRegions(keyholders, maxPerRegion = 2) {
+  const by = Object.create(null); for (const k of keyholders) (by[k.region] = by[k.region] || []).push(k.address);
+  return Object.entries(by).filter(([, a]) => a.length > maxPerRegion).map(([region, a]) => ({ region, count: a.length }));
+}
+/* Blind-signing defense (the 2025 Bybit theft: signers' screens showed one transaction while their wallets signed
+   another). reviewAndSign builds the summary and a short fingerprint FROM THE EXACT BYTES it is about to sign, and
+   signs only if confirm(summary, fingerprint) says yes. Run confirm on a second device (e.g. a phone that shows the
+   fingerprint) so a compromised computer can't swap the transaction between what you read and what you sign. */
+export async function signingFingerprint(tx, signerAddress) {
+  const bytes = Uint8Array.from(xrpl.encodeForMultiSigning({ ...tx, SigningPubKey: "" }, signerAddress).match(/../g).map(h => parseInt(h, 16)));
+  const h = Array.from(new Uint8Array(await globalThis.crypto.subtle.digest("SHA-256", bytes)), b => b.toString(16).padStart(2, "0")).join("").toUpperCase();
+  return h.slice(0, 16).match(/..../g).join("-");
+}
+export async function reviewAndSign(wallet, tx, { confirm, currentList = null, knownAddresses = [] }) {
+  if (typeof confirm !== "function") throw new Error("reviewAndSign needs a confirm(summary, fingerprint) step");
+  const exact = xrpl.decode(xrpl.encode({ ...tx, SigningPubKey: "" }));   // what will really be signed, round-tripped through the encoder
+  const summary = describeTx(exact, { currentList, knownAddresses }), fingerprint = await signingFingerprint(exact, wallet.address);
+  if ((await confirm(summary, fingerprint)) !== true) throw new Error("not confirmed: nothing signed");
+  return wallet.sign(exact, true);
+}
+/** Plain-words summary a signer must read (and confirm on a second device) before signing. It names EVERYTHING that
+    changes where money goes or who controls it: tags, which issuer's token, flags, memos, every signer added or
+    removed. Anything it doesn't recognise is listed field by field and marked unusual. currentList: the signer list
+    now on the ledger, so a change can say who comes and goes. */
+const ASF = { 1: "require destination tags", 2: "require authorization", 3: "disallow XRP", 4: "the MASTER KEY", 6: "no-freeze", 7: "global freeze", 8: "DefaultRipple (lets funds ripple through)",
+  9: "DEPOSIT PROTECTION (who may send to this account)", 10: "outside NFT minting", 12: "block incoming NFT offers", 13: "block incoming checks", 14: "block incoming payment channels", 15: "block incoming trust lines" };
+/* Text from a transaction (memos, website names) is shown made-safe: invisible characters, text-direction overrides and
+   line breaks are replaced with a visible marker, so a memo can't fake extra lines or flip what the reader sees. */
+const safeText = t => String(t).replace(/[\u202A-\u202E\u2066-\u2069\u200B-\u200F\uFEFF\u0000-\u001F\u007F]/g, "⍰");
+/* Address poisoning: an address that starts AND ends like a known one but isn't it. */
+export const lookAlikeOf = (addr, known) => [...(known || [])].find(k => k !== addr && typeof k === "string" && typeof addr === "string" &&
+  k.split(":")[0].slice(0, 4) === addr.slice(0, 4) && k.split(":")[0].slice(-4) === addr.slice(-4)) || null;
+export function describeTx(tx, { currentList = null, knownAddresses = [] } = {}) {
+  const amt = a => typeof a === "string" ? `${Number(a) / 1e6} XRP` : a ? `${a.value} ${a.currency.length === 3 ? a.currency : "token " + a.currency} issued by ${a.issuer}` : "";
+  const extras = [];
+  if (tx.DestinationTag != null) extras.push(`destination tag ${tx.DestinationTag}`);
+  if (tx.Flags & 0x00020000 && tx.TransactionType === "Payment") extras.push("PARTIAL PAYMENT (the receiver may get far less)");
+  if (tx.SendMax != null) extras.push(`may spend up to ${amt(tx.SendMax)}`);
+  if (tx.Paths) extras.push("routed through other accounts");
+  if (tx.InvoiceID) extras.push(`invoice ${tx.InvoiceID.slice(0, 12)}…`);
+  if (tx.Memos && tx.Memos.length) extras.push(`${tx.Memos.length} memo(s): ${tx.Memos.map(m => { try { return "\"" + safeText(xrpl.convertHexToString(m.Memo.MemoData)).slice(0, 80) + "\""; } catch (_) { return "?"; } }).join(" | ")}`);
+  const tail = extras.length ? ` [${extras.join("; ")}]` : "";
+  switch (tx.TransactionType) {
+    case "Payment": { const la = lookAlikeOf(tx.Destination, knownAddresses);
+      return `${la ? `WARNING, LOOK-ALIKE ADDRESS: the destination starts and ends like ${la} but is NOT that account. ` : ""}Send ${amt(tx.Amount || tx.DeliverMax)} from ${tx.Account} to ${tx.Destination}${tail}`; }
+    case "SignerListSet": {
+      const now = new Map((currentList ? currentList.SignerEntries : []).map(e => [e.SignerEntry.Account, e.SignerEntry.SignerWeight]));
+      const next = new Map((tx.SignerEntries || []).map(e => [e && e.SignerEntry ? e.SignerEntry.Account : "(malformed entry)", e && e.SignerEntry ? e.SignerEntry.SignerWeight : 0]));
+      const added = [...next].filter(([a]) => !now.has(a)).map(([a, w]) => `${a} (weight ${w})`), removed = [...now.keys()].filter(a => !next.has(a));
+      return `CHANGE WHO CAN MOVE MONEY: quorum ${tx.SignerQuorum}; ` + (currentList ? `adds ${added.join(", ") || "nobody"}; removes ${removed.join(", ") || "nobody"}` : `full new list: ${[...next].map(([a, w]) => `${a} (weight ${w})`).join(", ")}`) + tail;
+    }
+    case "EscrowCreate": return `Lock ${amt(tx.Amount)} for ${tx.Destination === tx.Account ? "the treasury itself" : tx.Destination} until ${tx.FinishAfter ? new Date((tx.FinishAfter + 946684800) * 1000).toISOString().slice(0, 10) : "a condition is met"}${tx.Condition ? " (needs a secret)" : ""}${tx.CancelAfter ? ", cancellable after " + new Date((tx.CancelAfter + 946684800) * 1000).toISOString().slice(0, 10) : ", NEVER cancellable"}${tail}`;
+    case "EscrowCancel": return `Cancel a locked slice (owner ${tx.Owner}, #${tx.OfferSequence}) back to the treasury${tail}`;
+    case "OfferCreate": return `Trade: give ${amt(tx.TakerGets)} for ${amt(tx.TakerPays)}${tx.Flags & 0x00030000 ? " (fill now or cancel)" : " (STANDING OFFER)"}${tail}`;
+    case "TrustSet": return `Trust line for ${amt(tx.LimitAmount)}${(tx.Flags & 0x00040000) ? " — CLEARS NoRipple (funds can ripple out)" : (tx.Flags & 0x00020000) ? " (NoRipple set)" : " — NoRipple NOT set"}${tail}`;
+    case "AccountSet": {
+      const parts = [];
+      if (tx.SetFlag != null) parts.push(`turn ON ${ASF[tx.SetFlag] || "setting #" + tx.SetFlag}`);
+      if (tx.ClearFlag != null) parts.push(`turn OFF ${ASF[tx.ClearFlag] || "setting #" + tx.ClearFlag}`);
+      if (tx.Domain !== undefined) { let d = ""; try { d = xrpl.convertHexToString(tx.Domain); } catch (_) {} parts.push(`set the account's website to "${safeText(d)}"${safeText(d) !== d ? " (CONTAINS HIDDEN CHARACTERS)" : ""}`); }
+      if (tx.NFTokenMinter !== undefined) parts.push(`let ${tx.NFTokenMinter} mint NFTs in this account's name`);
+      const danger = [4, 8, 9, 10, 12, 13, 14, 15].includes(tx.ClearFlag) || [8, 10].includes(tx.SetFlag) || tx.Domain !== undefined || tx.NFTokenMinter !== undefined;
+      return (danger ? "DANGEROUS: " : "") + (parts.length ? parts.join("; ") : "Account settings: no flags changed") + tail;
+    }
+    case "SetRegularKey": return tx.RegularKey ? `DANGEROUS: give key ${tx.RegularKey} full control${tail}` : `Remove the regular key${tail}`;
+    default: return safeText(`${tx.TransactionType} (unusual: check carefully): ${Object.entries(tx).filter(([k]) => !["TransactionType", "Account", "Sequence", "Fee", "LastLedgerSequence", "SigningPubKey"].includes(k)).map(([k, v]) => `${k}=${JSON.stringify(v)}`).join(", ")}`);
+  }
+}
+/** Heartbeats: lastSeen = { address: Date or ms }. Returns who is fine, late, or due for replacement. */
+export function heartbeatStatus(lastSeen, boardAddresses, now = Date.now(), o = SUCCESSION_DEFAULTS) {
+  const out = { ok: [], late: [], replace: [] }, period = o.heartbeatDays * 86400e3;
+  for (const a of boardAddresses) {
+    const seen = lastSeen[a] ? +new Date(lastSeen[a]) : 0, missed = Math.floor((now - seen) / period);
+    // a public notice goes out first; the member can show up and dispute it before the replacement is signed
+    if (missed >= o.missedBeforeReplace) out.replace.push({ address: a, noticeUntil: new Date(now + o.replaceWithinDays * 86400e3).toISOString().slice(0, 10), replaceBy: new Date(now + o.replaceWithinDays * 86400e3).toISOString().slice(0, 10) });
+    else if (missed >= 1) out.late.push(a); else out.ok.push(a);
+  }
+  return out;
+}
+/** Members whose heartbeat lapsed, read from the ledger: only memos sent from the member's OWN account count, so
+    nobody can make an active member look absent (or keep a vanished one looking alive). */
+export async function lapsedFromLedger(client, members, treasury, { nowMs = Date.now(), days = SUCCESSION_DEFAULTS.heartbeatDays * SUCCESSION_DEFAULTS.missedBeforeReplace, pages = 20 } = {}) {
+  const since = Math.floor(nowMs / 1000) - 946684800 - days * 86400, out = [];
+  for (const m of members) {
+    let alive = false, proven = false, marker;   // silence must be PROVEN; unreadable (spammed) history counts as present
+    for (let i = 0; i < pages && !alive && !proven; i++) {
+      const r = await client.request({ command: "account_tx", account: m, limit: 200, marker });
+      for (const t of r.result.transactions || []) { const x = t.tx_json || t.tx; if (!x) continue;
+        if (x.date != null && x.date < since) { proven = true; break; }
+        if (x.Account !== m || (t.meta && t.meta.TransactionResult !== "tesSUCCESS")) continue;
+        try { if ((x.Memos || []).some(mm => { const j = JSON.parse(xrpl.convertHexToString(mm.Memo.MemoData)); return j.t === "board-alive" && j.for === treasury; })) { alive = true; break; } } catch (_) {} }
+      marker = r.result.marker; if (!marker) proven = true;
+    }
+    if (!alive && proven) out.push(m);
+  }
+  return out;
+}
+/** A board member's heartbeat: a no-op AccountSet from the member's own funded account with a memo. */
+export async function sendHeartbeat(client, memberWallet, treasuryAddress) {
+  return (await submit(client, memberWallet, { TransactionType: "AccountSet", Account: memberWallet.address,
+    Memos: [{ Memo: { MemoData: xrpl.convertStringToHex(JSON.stringify({ t: "board-alive", for: treasuryAddress, d: new Date().toISOString().slice(0, 10) })) } }] })).hash;
+}
