@@ -5,7 +5,7 @@
   "type": "module",
   "license": "Apache-2.0",
   "scripts": {
-    "test": "node test/attacks4.test.js && node test/attacks5.test.js && node test/attacks6.test.js && node test/attacks10.test.js && node test/attacks12.test.js && node test/attacks13.test.js && node test/attacks16.test.js && node test/attacks22.test.js && node test/attacks22-fuzz.test.js && node test/attacks25-fuzz.test.js && node test/attacks26.test.js && node test/attacks27.test.js && node test/attacks29.test.js && node test/attacks30.test.js && node test/attacks32-fuzz.test.js && node test/attacks33-rules.test.js && node test/attacks35.test.js && node test/attacks38.test.js && node test/attacks41.test.js && node test/attacks44.test.js && node test/attacks48.test.js && node test/attacks50-gate.test.js && node test/attacks51.test.js && node test/attacks52.test.js && node test/attacks73.test.js"
+    "test": "node test/attacks4.test.js && node test/attacks5.test.js && node test/attacks6.test.js && node test/attacks10.test.js && node test/attacks12.test.js && node test/attacks13.test.js && node test/attacks16.test.js && node test/attacks22.test.js && node test/attacks22-fuzz.test.js && node test/attacks25-fuzz.test.js && node test/attacks26.test.js && node test/attacks27.test.js && node test/attacks29.test.js && node test/attacks30.test.js && node test/attacks32-fuzz.test.js && node test/attacks33-rules.test.js && node test/attacks35.test.js && node test/attacks38.test.js && node test/attacks41.test.js && node test/attacks44.test.js && node test/attacks48.test.js && node test/attacks50-gate.test.js && node test/attacks51.test.js && node test/attacks52.test.js && node test/attacks73.test.js && node test/attacks74.test.js"
   },
   "dependencies": {
     "xrpl": "5.4.0"

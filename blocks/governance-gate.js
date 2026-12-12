@@ -157,8 +157,14 @@ export async function boardFromLedger(client, account, boardWeight = GATE_LAYOUT
 export async function votesFromLedger(client, boardAddresses, proposalId) {
   const out = [];
   for (const m of boardAddresses) {
-    let r; try { r = await client.request({ command: "account_tx", account: m, limit: 200 }); } catch (_) { continue; }
-    for (const t of r.result.transactions || []) {
+    // read every page: anyone can send a member hundreds of tiny payments to push their vote off the first page
+    const txs = []; let marker;
+    for (let page = 0; ; page++) {
+      if (page >= 25) throw new Error(`board member ${m}'s history is too long to read every vote (fail closed)`);
+      let r; try { r = await client.request({ command: "account_tx", account: m, limit: 200, marker }); } catch (_) { break; }
+      txs.push(...(r.result.transactions || [])); marker = r.result.marker; if (!marker) break;
+    }
+    for (const t of txs) {
       const x = t.tx_json || t.tx; if (!x || x.Account !== m || !x.Memos) continue;
       if (t.meta && t.meta.TransactionResult && t.meta.TransactionResult !== "tesSUCCESS") continue;
       try { const v = JSON.parse(xrpl.convertHexToString(x.Memos[0].Memo.MemoData)); if (v.t === "gov-vote" && v.p === proposalId) out.push({ member: m, proposalId, approve: v.v === 1, atMs: x.date != null ? (x.date + 946684800) * 1000 : 0 }); } catch (_) {}
@@ -193,11 +199,22 @@ export async function gateCheck(tx, proposal, votes, board, opts = {}) {
   if (nowMs - proposal.createdMs > PROPOSAL_MAX_AGE_DAYS * 86400e3) reasons.push(`approval expired: proposals must be used within ${PROPOSAL_MAX_AGE_DAYS} days`);
   if (postedAtMs != null && nowMs < waitUntil) reasons.push(`waiting period not over (${Math.ceil((waitUntil - nowMs) / 3600e3)} h left)`);
   if (kind === "disasterPayout" && !disasterVerified) reasons.push("disaster declaration not verified, so the short wait doesn't apply");
-  const latest = new Map();
+  const latest = new Map(), postedFrom = postedAtMs != null ? Math.max(postedAtMs, proposal.createdMs) : null;
+  let early = 0;
   [...votes].map((v, i) => ({ ...v, _o: v.atMs != null ? v.atMs : i })).sort((a, b) => a._o - b._o)
-    .forEach(v => { if (v.proposalId === proposal.id && board.includes(v.member)) latest.set(v.member, v.approve === true); });   // only an explicit yes counts (not "no", 1, or any other truthy value)
-  const yes = [...latest.values()].filter(Boolean).length;
+    .forEach(v => { if (v.proposalId !== proposal.id || !board.includes(v.member)) return;
+      // a vote cast before the proposal was public was arranged out of sight: it doesn't count
+      if (v.atMs != null && postedFrom != null && v.atMs < postedFrom) { early++; return; }
+      latest.set(v.member, { yes: v.approve === true, atMs: v.atMs }); });   // only an explicit yes counts (not "no", 1, or any other truthy value)
+  const yesVotes = [...latest.values()].filter(v => v.yes), yes = yesVotes.length;
+  if (early) reasons.push(`${early} vote(s) were cast before the proposal was posted publicly and don't count`);
   if (yes < BOARD_VOTES_NEEDED[kind]) reasons.push(`board approvals ${yes} of ${BOARD_VOTES_NEEDED[kind]} needed`);
+  // last-second approvals: once the deciding vote is in, the approved proposal must stay public for a while before it
+  // can run (like a governance timelock), so nobody can approve and execute in the same breath
+  else if (yesVotes.every(v => Number.isFinite(v.atMs))) {
+    const deciding = yesVotes.map(v => v.atMs).sort((a, b) => a - b)[BOARD_VOTES_NEEDED[kind] - 1], settleMs = Math.min(24, WAITS_HOURS[kind] / 3) * 3600e3;
+    if (nowMs < deciding + settleMs) reasons.push(`the approval only became final ${((nowMs - deciding) / 3600e3).toFixed(1)} h ago: approved proposals stay public ${settleMs / 3600e3} h before they can run`);
+  }
   // trade values are worked out here, where waiting is allowed (live price functions read the ledger); a failure means no value
   let tradeValues = null;
   if (kind === "trade" && Object.prototype.hasOwnProperty.call(opts, "valueOf") && typeof opts.valueOf === "function") {

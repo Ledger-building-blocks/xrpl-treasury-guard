@@ -2,6 +2,14 @@
 
 Every fix here was found by a round of deliberate attacks against the code, run after the previous round's fixes. Holes are listed only after they're fixed, and each fix comes with a test that proves it.
 
+## Round 74 (December 2026): vote timing and buried votes
+
+3 governance tricks; all 3 got through before the fix and are blocked now (`test/attacks74.test.js`).
+
+- **Last-second approvals.** A proposal could sit with no votes for its whole waiting period, then get its approvals in the last minutes and run at once, so nobody could react to the approval itself (the Beanstalk pattern). Once the deciding vote is in, the approved proposal now stays public for a third of its waiting time (up to 24 hours) before it can run, like a governance timelock.
+- **Votes arranged out of sight.** Votes cast on a proposal's id before the proposal was posted publicly counted. They don't anymore.
+- **Buried votes.** Anyone could send a board member hundreds of tiny payments so that member's votes fell off the first page the gate read. Every page is read now.
+
 ## Round 73 (December 2026): knocking the gatekeeper offline
 
 4 ways to stall a treasury release without stealing anything; 2 got through before the fix and all 4 are blocked now (`test/attacks73.test.js`).
