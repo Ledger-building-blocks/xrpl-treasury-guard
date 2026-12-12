@@ -1,5 +1,7 @@
 # XRPL Treasury Guard
 
+[![tests](https://github.com/Ledger-building-blocks/xrpl-treasury-guard/actions/workflows/test.yml/badge.svg)](https://github.com/Ledger-building-blocks/xrpl-treasury-guard/actions/workflows/test.yml)
+
 A shared treasury on the XRP Ledger that no small group of people, and no single stolen key, can drain.
 
 ## Why this exists
