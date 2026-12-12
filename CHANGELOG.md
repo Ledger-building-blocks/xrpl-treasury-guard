@@ -2,6 +2,24 @@
 
 Every fix here was found by a round of deliberate attacks against the code, run after the previous round's fixes. Holes are listed only after they're fixed, and each fix comes with a test that proves it.
 
+## Round 77 (December 2026): future XRPL changes
+
+The XRP Ledger keeps adding features through amendments (vaults and lending are next). A check written against today's list of ledger objects silently ignores tomorrow's. 5 attacks; 4 got through before the fix and all are blocked now (`test/attacks77.test.js`).
+
+- **Unknown objects.** The treasury's lockdown check only looked for the object types it knew were risky, so a Vault (XLS-65), a Loan (XLS-66) or any object type a future amendment adds passed without comment. Now only a short list of types known to be harmless passes; anything else is flagged until someone checks what it can do with the treasury's money.
+- **NFT buy offers.** A buy offer from the treasury (anyone holding that NFT can take the money behind it) wasn't flagged. It is now.
+- Already safe: a new transaction type (like VaultWithdraw) is refused outright, because the gate only allows the types it knows.
+
+## Round 76 (December 2026): the build and publish setup
+
+The code can be perfect and still be poisoned on its way to users (the April 2025 xrpl.js package backdoor is exactly this). The setup was already right, but nothing checked it, so 7 kinds of tampering would have gone unnoticed. A new check (`test/attacks76.test.js`, also in every add-on repository) now runs with every test and fails on any of them:
+
+- a dependency not pinned to one exact version, or an install script in package.json;
+- a lockfile entry without an integrity hash, or downloaded from anywhere but the npm registry;
+- a test workflow that isn't read-only, uses secrets, runs on `pull_request_target`, installs with scripts on, keeps the checkout token, or uses a third-party action.
+
+Also this round: every repository now runs its full test suite automatically on each push (read-only), and GitHub's dependency alerts, secret scanning with push protection and private vulnerability reporting are on.
+
 ## Round 75 (December 2026): fee spikes and unknown outcomes
 
 4 attacks on how transactions are sent; all 4 got through before the fix and are blocked now (`test/attacks75.test.js`).

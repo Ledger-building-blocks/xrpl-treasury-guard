@@ -427,6 +427,10 @@ function settingIssues(state, cfg) {
    BEFORE funding the treasury: a channel's or escrow's money has already left, so only finding it first protects it.
    Each such object stops all gated activity except the transaction that removes it. */
 const OPEN = "open: ";
+// ledger objects a treasury can own that can't move its money on their own (trust lines, its signer list, NFT pages, ...)
+const SAFE_OBJECTS = new Set(["RippleState", "SignerList", "NFTokenPage", "DirectoryNode", "DepositPreauth", "Delegate", "MPToken", "DID", "Credential", "Oracle"]);
+// types handled case by case above (only some of them are a problem, e.g. a check TO the treasury is fine)
+const OBJECTS_CHECKED_ABOVE = new Set(["PayChannel", "Check", "Escrow", "Offer", "NFTokenOffer", "Ticket"]);
 function openObjectIssues(state) {
   if (!Array.isArray(state.objects)) return [OPEN + "the treasury's open ledger objects weren't read (use readLockdown), so setup time bombs can't be ruled out"];
   const me = state.account, r = [], nowR = Math.floor(Date.now() / 1000) - 946684800;
@@ -438,6 +442,10 @@ function openObjectIssues(state) {
     else if (t === "Offer" && o.Account === me && !(o.Expiration && o.Expiration <= nowR + 3600)) r.push(OPEN + "a standing DEX offer that anyone can fill later: cancel it");
     else if (t === "NFTokenOffer" && o.Owner === me && ((o.Flags || 0) & 1)) r.push(OPEN + `an NFT sell offer${o.Destination ? " for " + o.Destination : ""}: cancel it`);
     else if (t === "Ticket" && o.Account === me) r.push(OPEN + `ticket ${o.TicketSequence} (a transaction could have been pre-signed for it): burn it with an empty AccountSet`);
+    else if (t === "NFTokenOffer" && o.Owner === me && !((o.Flags || 0) & 1)) r.push(OPEN + `an NFT buy offer (anyone holding that NFT can take ${typeof o.Amount === "string" ? Number(o.Amount) / 1e6 + " XRP" : "the offered amount"}): cancel it`);
+    // anything else must be a type known to be harmless; a newer or unknown type (a Vault, a Loan, whatever a future
+    // amendment adds) could move money in ways this check doesn't understand, so it's flagged, not ignored
+    else if (!SAFE_OBJECTS.has(t) && !OBJECTS_CHECKED_ABOVE.has(t)) r.push(OPEN + `a ${t || "unknown"} object this check doesn't know: find out what it can do with the treasury's money before trusting the lockdown`);
   }
   return r;
 }
