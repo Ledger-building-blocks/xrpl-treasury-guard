@@ -2,6 +2,14 @@
 
 Every fix here was found by a round of deliberate attacks against the code, run after the previous round's fixes. Holes are listed only after they're fixed, and each fix comes with a test that proves it.
 
+## Round 73 (December 2026): knocking the gatekeeper offline
+
+4 ways to stall a treasury release without stealing anything; 2 got through before the fix and all 4 are blocked now (`test/attacks73.test.js`).
+
+- **A silent service.** The 2-of-3 gatekeeper already worked around a service that refused or sent a bad signature piece, but one that simply never answered hung the release forever. Every call to a service now has a time limit (`timeoutMs`, default 30 seconds), after which the other two are tried.
+- **Who failed?** When services failed, the error only named the last problem. Each failure is now recorded against the service that caused it, and `onServiceProblem` reports it even when the release succeeds anyway, so the board knows which machine to fix.
+- Already safe: a "queued" network result followed by a retry doesn't pay twice, and a service that stalls on its commitment is skipped.
+
 ## Round 67 (December 2026): "an error means it didn't happen", everywhere else
 
 The round-66 bug (reading a vague error as "nothing happened") was looked for in every block. It turned up in two more places; all 4 attacks got through before the fix and are blocked now (`test/attacks67.test.js`).
