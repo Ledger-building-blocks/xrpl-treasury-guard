@@ -373,7 +373,8 @@ export function lockdownIssues(state, gatekeeper, L = GATE_LAYOUT, cfg = {}) {
   const r = [];
   if (!(state.flags & 0x00100000)) r.push("the master key is still enabled");
   if (state.regularKey) r.push("a regular key is set");
-  if (state.delegates && state.delegates.length) r.push("another account holds delegated permissions");
+  if ((state.delegates && state.delegates.length) || (state.objects || []).some(o => o && o.LedgerEntryType === "Delegate" && o.Account === state.account))
+    r.push("another account holds delegated permissions");   // also found among the treasury's own objects, in case the delegation lookup wasn't available
   if ((state.flags & INCOMING_LOCK_FLAGS) !== INCOMING_LOCK_FLAGS) r.push("strangers can still send the treasury payments, trust lines, checks, NFT offers or channels (its history could be flooded): set Deposit Authorization and the four DisallowIncoming flags");
   if (state.flags & 0x00800000) r.push("DefaultRipple is on: outsiders could ripple funds out through the treasury");
   const rip = (state.lines || []).filter(l => l.no_ripple !== true);   // a line that doesn't REPORT NoRipple counts as rippling
@@ -428,7 +429,9 @@ export async function readLockdown(client, account) {
   const d = r.result.account_data || {}, lists = r.result.signer_lists || d.signer_lists || [];
   let delegates = [];
   try { delegates = (await client.request({ command: "account_objects", account, type: "delegate", ledger_index: "validated" })).result.account_objects || []; }
-  catch (e) { if (!/invalidParams|Invalid field|type/i.test(e.message)) throw e; }   // network without Permission Delegation: none can exist
+  // only the server's exact "I don't know this type" answer means the network has no Permission Delegation; any other
+  // error (a flaky server, a dropped connection) stops the check instead of being read as "no delegations"
+  catch (e) { if (!/\binvalidParams\b|Invalid field 'type'/.test(e.message)) throw e; }
   const lines = []; let marker;
   for (let i = 0; i < 20; i++) { const l = await client.request({ command: "account_lines", account, limit: 400, marker, ledger_index: "validated" }); lines.push(...(l.result.lines || [])); marker = l.result.marker; if (!marker) break; }
   const objects = []; marker = undefined;
