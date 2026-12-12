@@ -10,7 +10,7 @@ The biggest crypto thefts weren't clever math; they were a handful of keys, or t
 
 | File | What it does |
 |---|---|
-| `blocks/governance-gate.js` | **Propose → vote → wait → sign.** A gatekeeper key, split 2 of 3 among independent services (created together, so the whole key never exists anywhere), co-signs only an exact match to a proposal that was published, voted on and waited out. Caps on every payout, trade and lock; a 7-day cooling period for new recipients; a lockdown check that also finds anything left behind during setup. |
+| `blocks/governance-gate.js` | **Propose → vote → wait → sign.** A gatekeeper key, split 2 of 3 among independent services (created together, so the whole key never exists anywhere), co-signs only an exact match to a proposal that was published, voted on and waited out. If one service goes silent or sabotages, the release moves on to the other two after a time limit and reports which service failed. Caps on every payout, trade and lock; a 7-day cooling period for new recipients; a lockdown check that also finds anything left behind during setup. |
 | `blocks/board-multisig.js` | Board signing on a weighted signer list: replacing a member, turning off the master key, surviving the loss of several members while recovery keys alone can never sign, heartbeats, a "no more than two keyholders per region" check, and plain-words signing summaries with a fingerprint to compare on a second device. |
 | `blocks/treasury-vault.js` | Time-locked slices that unlock one at a time, a calculator for the most anyone could reach in N days, and public alerts for risky activity (including money leaving through other people's transactions). |
 | `blocks/treasury-triggers.js` | Buys nobody can predict or rig: the trigger comes from a secret split among board members plus a future ledger hash, committed once on the ledger and checkable by anyone afterward. Also a provably fair random pick (e.g. which sites get audited). |
@@ -33,7 +33,7 @@ Set up a treasury with `gateSignerList()` and check it with `readLockdown()` + `
 
 ## How it's been tested
 
-`npm test` runs this add-on's own share of the attack rounds: **210 attacks, all blocked**, and 50 checks that honest use still works. Among them:
+`npm test` runs this add-on's own share of the attack rounds: **214 attacks, all blocked**, and 52 checks that honest use still works. Among them:
 
 - Draining attempts and copies of real incidents.
 - Random-input stress tests.

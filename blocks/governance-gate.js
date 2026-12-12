@@ -860,14 +860,23 @@ export async function submitGated(client, tx, boardWallets, services, gate, ctx)
   const prepared = { ...(await client.autofill(tx, boardWallets.length + 1)), SigningPubKey: "" };
   const opts = { ...(ctx.opts || {}) };
   if (opts.currentLedger == null) opts.currentLedger = await client.getLedgerIndex();
-  let signer = null, last = "no service available";
+  // every call to a service has a time limit, so one silent or very slow service can't stall the release: the next
+  // group is tried instead. Each failure is recorded against the service that caused it, so the board knows which to fix.
+  const timeoutMs = ctx.timeoutMs ?? 30000;
+  const limit = (p, sid, what) => Promise.race([Promise.resolve(p), new Promise((_, no) => setTimeout(() => no(Object.assign(new Error(`service ${sid} didn't answer ${what} within ${timeoutMs / 1000}s (offline or stalling)`), { sid })), timeoutMs))]);
+  let signer = null; const blame = new Map();
   for (const g of groups(services, gate.needed)) {
-    try { const commits = g.map(s => s.commit()), pieces = [];
-      for (const s of g) pieces.push(await s.signShare(prepared, commits, { ...ctx, opts }));
-      signer = await aggregateGateSignature(prepared, commits, pieces, gate); break; }
-    catch (e) { last = e.message; }
+    let sid = null;
+    try { const commits = [];
+      for (const s of g) { sid = s.id; commits.push(await limit(s.commit(), s.id, "with its commitment")); }
+      const pieces = [];
+      for (const s of g) { sid = s.id; pieces.push(await limit(s.signShare(prepared, commits, { ...ctx, opts }), s.id, "with its signature piece")); }
+      sid = null; signer = await aggregateGateSignature(prepared, commits, pieces, gate); break; }
+    catch (e) { const m = /service (\d+)/.exec(e.message), who = e.sid ?? (m ? Number(m[1]) : sid);
+      if (who != null && !blame.has(who)) blame.set(who, e.message.replace(/^service \d+ /, "")); }
   }
-  if (!signer) throw new Error("gatekeeper didn't sign: " + last);
+  if (!signer) throw new Error("gatekeeper didn't sign. " + ([...blame].map(([id, m]) => `Service ${id}: ${m}`).join("; ") || "no service available"));
+  if (blame.size) ctx.onServiceProblem && ctx.onServiceProblem([...blame].map(([id, message]) => ({ id, message })));   // released, but tell someone
   const blob = xrpl.multisign([...boardWallets.map(w => w.sign(prepared, true).tx_blob), xrpl.encode({ ...prepared, Signers: [{ Signer: signer }] })]);
   const r = await client.submit(blob);
   return r.result.engine_result === "tesSUCCESS" ? { ok: true, hash: xrpl.hashes.hashSignedTx(blob) } : { ok: false, refused: r.result.engine_result };
