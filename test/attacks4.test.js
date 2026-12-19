@@ -48,7 +48,9 @@ function fakeLedger() {
     async autofill(tx, n = 0) { return { ...tx, Sequence: seq++, Fee: String(12 * (1 + n)), LastLedgerSequence: 1020 }; },
     async getLedgerIndex() { return 1000; },
     async request(r) { if (r.command === "account_info") return { result: { account_data: { Flags: LOCK.flags }, signer_lists: [list] } };
-      if (r.command === "account_objects") return { result: { account_objects: [] } }; if (r.command === "account_tx") return { result: { transactions: [] } }; return { result: {} }; },
+      if (r.command === "account_objects") return { result: { account_objects: [] } }; if (r.command === "account_tx") return { result: { transactions: [] } };
+      if (r.command === "tx") { if (!this.done || !this.done.has(r.transaction)) throw new Error("txnNotFound"); return { result: { hash: r.transaction, validated: true, meta: { TransactionResult: "tesSUCCESS" } } }; }
+      return { result: {} }; },
     async submit(blob) {
       const d = xrpl.decode(blob); let w = 0;
       for (const s of d.Signers || []) {
@@ -57,6 +59,7 @@ function fakeLedger() {
         w += weight[S.Account] || 0;
       }
       this.submitted.push(d);
+      if (w >= list.SignerQuorum) (this.done = this.done || new Set()).add(xrpl.hashes.hashSignedTx(blob));
       return { result: { engine_result: w >= list.SignerQuorum ? "tesSUCCESS" : "tefBAD_QUORUM" } };
     } };
 }

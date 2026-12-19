@@ -875,6 +875,23 @@ export async function aggregateGateSignature(prepared, commits, sigShares, gate)
   return { Account: gate.address, SigningPubKey: gate.publicKey, TxnSignature: toHex(cat(f.Rb, n2le(z))) };
 }
 function* groups(arr, k, s = 0, pick = []) { if (pick.length === k) { yield pick; return; } for (let i = s; i < arr.length; i++) yield* groups(arr, k, i + 1, [...pick, arr[i]]); }
+/* A server's first answer to a submit is only a forecast: the transaction can still fail, or still go through after
+   a "try again" answer. Only the validated ledger's answer counts. Returns the validated result code, or
+   "tefMAX_LEDGER" once the transaction's last ledger has passed without it; throws (unknownOutcome) if neither can
+   be established, with the hash to look up. */
+async function finalOutcome(client, hash, lastLedger, { tries = 40, waitMs = 1000 } = {}) {
+  const look = async () => { try { const t = await client.request({ command: "tx", transaction: hash });
+    if (t && t.result && t.result.validated === true && t.result.meta && typeof t.result.meta.TransactionResult === "string") return t.result.meta.TransactionResult; } catch (_) {} return null; };
+  for (let i = 0; i < tries; i++) {
+    const code = await look(); if (code) return code;
+    try { const l = await client.request({ command: "ledger", ledger_index: "validated" }), idx = Number(l.result.ledger_index ?? (l.result.ledger && l.result.ledger.ledger_index));
+      if (l.result.validated === true && Number.isSafeInteger(lastLedger) && Number.isSafeInteger(idx) && idx > lastLedger) return (await look()) || "tefMAX_LEDGER"; } catch (_) {}
+    await new Promise(r => setTimeout(r, waitMs));
+  }
+  const e = new Error(`submitted but not yet validated: ${hash} (it may or may not have gone through: look it up before retrying)`); e.unknownOutcome = true; e.hash = hash; throw e;
+}
+/** Is a server's first answer a refusal that can't turn into success later? (tefALREADY means it is already in.) */
+const refusedForGood = code => typeof code === "string" && /^(tem|tef|tel)/.test(code) && code !== "tefALREADY";
 /** Full release: board signatures + the gatekeeper's threshold signature, combined and submitted.
     services: GateService objects (or remote stubs with the same commit/signShare); ctx: { proposal, votes, board, opts }
     that each service checks for itself. Tries every group of services, so one offline or corrupt service can't block. */
@@ -903,6 +920,10 @@ export async function submitGated(client, tx, boardWallets, services, gate, ctx)
   if (!signer) throw new Error("gatekeeper didn't sign. " + ([...blame].map(([id, m]) => `Service ${id}: ${m}`).join("; ") || "no service available"));
   if (blame.size) ctx.onServiceProblem && ctx.onServiceProblem([...blame].map(([id, message]) => ({ id, message })));   // released, but tell someone
   const blob = xrpl.multisign([...boardWallets.map(w => w.sign(prepared, true).tx_blob), xrpl.encode({ ...prepared, Signers: [{ Signer: signer }] })]);
-  const r = await client.submit(blob);
-  return r.result.engine_result === "tesSUCCESS" ? { ok: true, hash: xrpl.hashes.hashSignedTx(blob) } : { ok: false, refused: r.result.engine_result };
+  // "ok" means a validated ledger shows the release succeeded, never just that a server accepted it for later
+  const hash = xrpl.hashes.hashSignedTx(blob);
+  const r = await client.submit(blob), first = r && r.result && r.result.engine_result;
+  if (refusedForGood(first)) return { ok: false, refused: first };
+  const code = await finalOutcome(client, hash, prepared.LastLedgerSequence, ctx.confirm);
+  return code === "tesSUCCESS" ? { ok: true, hash, validated: true } : { ok: false, refused: code, hash };
 }

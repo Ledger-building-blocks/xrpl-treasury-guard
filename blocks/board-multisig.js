@@ -31,6 +31,8 @@ async function submit(client, wallet, tx) {
       e.message += ` (transaction ${signed.hash} may or may not have gone through: look it up before retrying)`; }
     throw e;
   }
+  if (!res || !res.result || res.result.validated !== true || !res.result.meta) {   // not from a validated ledger: not final
+    const e = new Error(`transaction ${signed.hash} has no validated result yet (it may or may not have gone through: look it up before retrying)`); e.unknownOutcome = true; e.hash = signed.hash; throw e; }
   const code = res.result.meta.TransactionResult;
   if (code !== "tesSUCCESS") throw new Error(code);
   return res.result;
@@ -42,21 +44,35 @@ export async function setSignerList(client, treasuryWallet, signerAddresses, quo
   return (await submit(client, treasuryWallet, { TransactionType: "SignerListSet", Account: treasuryWallet.address, SignerQuorum: quorum,
     SignerEntries: signerAddresses.map(a => ({ SignerEntry: { Account: a, SignerWeight: 1 } })) })).hash;
 }
+/* A server's first answer to a submit is only a forecast: the transaction can still fail, or still go through after
+   a "try again" answer. Only the validated ledger's answer counts. Returns the validated result code, or
+   "tefMAX_LEDGER" once the transaction's last ledger has passed without it; throws (unknownOutcome) if neither can
+   be established, with the hash to look up. */
+async function finalOutcome(client, hash, lastLedger, { tries = 40, waitMs = 1000 } = {}) {
+  const look = async () => { try { const t = await client.request({ command: "tx", transaction: hash });
+    if (t && t.result && t.result.validated === true && t.result.meta && typeof t.result.meta.TransactionResult === "string") return t.result.meta.TransactionResult; } catch (_) {} return null; };
+  for (let i = 0; i < tries; i++) {
+    const code = await look(); if (code) return code;
+    try { const l = await client.request({ command: "ledger", ledger_index: "validated" }), idx = Number(l.result.ledger_index ?? (l.result.ledger && l.result.ledger.ledger_index));
+      if (l.result.validated === true && Number.isSafeInteger(lastLedger) && Number.isSafeInteger(idx) && idx > lastLedger) return (await look()) || "tefMAX_LEDGER"; } catch (_) {}
+    await new Promise(r => setTimeout(r, waitMs));
+  }
+  const e = new Error(`submitted but not yet validated: ${hash} (it may or may not have gone through: look it up before retrying)`); e.unknownOutcome = true; e.hash = hash; throw e;
+}
+/** Is a server's first answer a refusal that can't turn into success later? (tefALREADY means it is already in.) */
+const refusedForGood = code => typeof code === "string" && /^(tem|tef|tel)/.test(code) && code !== "tefALREADY";
 /** Build any transaction for the treasury, collect signatures from the given signer wallets, submit.
-    Returns { hash } on success or { refused: engine_result } when the ledger rejects the quorum. */
-export async function multisignAndSubmit(client, tx, signerWallets) {
+    Returns { hash } only once a validated ledger shows success, or { refused } when the ledger turns it down for good. */
+export async function multisignAndSubmit(client, tx, signerWallets, { confirm } = {}) {
   const prepared = await client.autofill(tx, signerWallets.length);
   const blob = xrpl.multisign(signerWallets.map(w => w.sign(prepared, true).tx_blob));
-  const r = await client.submit(blob);
-  if (r.result.engine_result !== "tesSUCCESS") return { refused: r.result.engine_result };
   const h = xrpl.hashes.hashSignedTx(blob);
-  for (let i = 0; i < 20; i++) {
-    try { const t = await client.request({ command: "tx", transaction: h }); if (t.result.validated) {
-      if (t.result.meta.TransactionResult !== "tesSUCCESS") throw new Error(t.result.meta.TransactionResult); return { hash: h }; } }
-    catch (e) { if (/^te|^tec/.test(e.message)) throw e; }
-    await new Promise(r => setTimeout(r, 1000));
-  }
-  throw new Error("submitted but not yet validated: " + h);
+  const r = await client.submit(blob), first = r && r.result && r.result.engine_result;
+  if (refusedForGood(first)) return { refused: first };
+  const code = await finalOutcome(client, h, prepared.LastLedgerSequence, confirm);
+  if (code === "tefMAX_LEDGER") return { refused: code, hash: h };
+  if (code !== "tesSUCCESS") throw new Error(code);
+  return { hash: h };
 }
 /** Board change: current signers (a quorum) approve a new signer list. */
 /* A plain (equal-weight) list must need a majority: a quorum of 1 or 2 out of many lets one or two keys move everything. */

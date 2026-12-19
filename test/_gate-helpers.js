@@ -23,7 +23,15 @@ export function makeTreasury({ recipients = [], balances = { XRP: 1e9 }, gate = 
         w += weight[S.Account] || 0;
       }
       this.submitted.push(d);
-      return { result: { engine_result: w >= list.SignerQuorum ? "tesSUCCESS" : "tefBAD_QUORUM" } };
+      if (w >= list.SignerQuorum) this.validatedTx[xrpl.hashes.hashSignedTx(blob)] = this.finalCode || "tesSUCCESS";
+      return { result: { engine_result: w >= list.SignerQuorum ? (this.firstAnswer || "tesSUCCESS") : "tefBAD_QUORUM" } };
+    },
+    // the validated ledger's answer (finalCode: what it turns out to be; neverValidates: it never shows up)
+    validatedTx: {},
+    async request(q) {
+      if (q.command === "tx") { const code = this.validatedTx[q.transaction]; if (!code || this.neverValidates) throw new Error("txnNotFound"); return { result: { hash: q.transaction, validated: true, meta: { TransactionResult: code } } }; }
+      if (q.command === "ledger") return { result: { ledger_index: this.index, validated: true } };
+      throw new Error("not mocked: " + q.command);
     } };
   const services = () => g.shares.map(s => new gov.GateService(s, g.public, { fresh: true, trustCaller: gov.TESTS_ONLY }));
   return { tr, board, B, rec, g, list, lockdown, opts, ledger, services };
