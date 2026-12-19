@@ -35,7 +35,7 @@ Set up a treasury with `gateSignerList()` and check it with `readLockdown()` + `
 
 ## How it's been tested
 
-`npm test` runs this add-on's own share of the attack rounds: **237 attacks, all blocked**, and 60 checks that honest use still works. Among them:
+`npm test` runs this add-on's own share of the attack rounds: **247 attacks, all blocked**, and 64 checks that honest use still works. Among them:
 
 - Draining attempts and copies of real incidents.
 - Random-input stress tests.
@@ -51,7 +51,7 @@ Set up a treasury with `gateSignerList()` and check it with `readLockdown()` + `
 
 ## Part of XRPL Building Blocks
 
-This add-on is one piece of [XRPL Building Blocks](https://github.com/Ledger-building-blocks/xrpl-building-blocks), open tools for putting real-world money flows on the XRP Ledger so anyone can follow a dollar. That repository has every add-on together, the full attack suite (727 attacks, all blocked), a Testnet runner and the threat model. The watchdog that reads the ledger for warning signs is [Ledger Watch](https://github.com/Ledger-watch/ledger-watch).
+This add-on is one piece of [XRPL Building Blocks](https://github.com/Ledger-building-blocks/xrpl-building-blocks), open tools for putting real-world money flows on the XRP Ledger so anyone can follow a dollar. That repository has every add-on together, the full attack suite (742 attacks, all blocked), a Testnet runner and the threat model. The watchdog that reads the ledger for warning signs is [Ledger Watch](https://github.com/Ledger-watch/ledger-watch).
 
 **Status:** this is the core, not the finished building. It's tested hard but not yet audited by an outside firm. Use it on Testnet first. Ideas, issues and forks are welcome.
 
