@@ -2,6 +2,12 @@
 
 Every fix here was found by a round of deliberate attacks against the code, run after the previous round's fixes. Holes are listed only after they're fixed, and each fix comes with a test that proves it.
 
+## Round 82 (December 2026): garbage in
+
+A sweep before more add-ons are opened up: every exported function of every block was called with hostile arguments and hostile servers. About 7,000 calls. No function hung, poisoned `Object.prototype`, or answered "yes" to garbage where that would matter.
+
+One thing fell out. `auditLayout` in `blocks/board-multisig.js` looped over whatever counts it was given, so a huge or endless number (a typo, a bad config file) ran the program out of memory instead of giving an answer, and a negative, fractional or missing number got an answer that meant nothing. It now takes only whole counts from 0 to 32 (32 signers in all, the ledger's own limit), whole weights and a quorum of at least 1, and refuses anything else with an ordinary error. 11 attacks; 10 got through before the fix.
+
 ## Round 81 (December 2026): a stranger can fill your history
 
 Measured on Testnet: DepositAuth and the DisallowIncoming flags block a stranger's checks, trust lines and payment channels, but not their escrows or credentials, which still land in your account's history for only the fee. A check that reads the whole history and stops at a page limit could be stopped for everyone that way. 16 attacks; 12 got through before the fix.

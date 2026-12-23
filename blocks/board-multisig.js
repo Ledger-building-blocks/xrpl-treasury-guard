@@ -125,6 +125,12 @@ export const SEVEN_MEMBER_LAYOUT = { boardWeight: 3, recoveryWeight: 2, quorum: 
     boardNeeded: how many board members alone must be able to sign. minBoardForRecovery: fewest board members that,
     with all recovery keys, may still act (1 = maximum survivability, 2 = harder to hijack). */
 export function auditLayout(o = SUCCESSION_DEFAULTS, boardN = 5, recoveryN = 3, boardNeeded = 3, minBoardForRecovery = 1) {
+  // XRPL allows 32 signer entries, so no real layout has more. Without this bound a huge or broken number (a typo, a
+  // bad config file) made the loops below run until the program ran out of memory.
+  const whole = (v, max) => Number.isSafeInteger(v) && v >= 0 && v <= max;
+  if (!o || typeof o !== "object" || !whole(boardN, 32) || !whole(recoveryN, 32) || boardN + recoveryN > 32 || !whole(boardNeeded, 32) || !whole(minBoardForRecovery, 32) ||
+      !whole(o.boardWeight, 65535) || !whole(o.recoveryWeight, 65535) || !whole(o.quorum, 4294967295) || o.quorum < 1)
+    throw new Error("auditLayout: counts must be whole numbers from 0 to 32 (32 signers in all), weights 0 to 65535, and a quorum of at least 1");
   const problems = [];
   for (let b = 0; b <= boardN; b++) for (let r = 0; r <= recoveryN; r++) {
     const ok = b * o.boardWeight + r * o.recoveryWeight >= o.quorum;
