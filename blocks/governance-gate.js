@@ -31,6 +31,7 @@
    plus all custodians can't; the gatekeeper with custodians alone can't; recovery needs the gatekeeper + 2 board
    + 2 custodians. Nothing moves without the gatekeeper, and the gatekeeper moves nothing without the board. */
 import * as xrpl from "xrpl";
+import { ownNewestOr } from "./own-newest.js";
 
 const C = globalThis.crypto;
 const toHex = b => [...b].map(x => x.toString(16).padStart(2, "0")).join("").toUpperCase();
@@ -97,7 +98,13 @@ export async function executedOnLedger(client, account, proposalId, o = {}) {
     }
     marker = r.result.marker; if (!marker) return false;
   }
-  throw new Error("history too long to check whether this proposal already ran (fail closed)");
+  // outside round (Dec 22): past the read limit (strangers can fill any history), the account's own chain is read
+  for (const t of await ownNewestOr(client, account, "history too long to check whether this proposal already ran")) {
+    const x = t.tx_json;
+    if (execMemoOf(x) === proposalId && t.meta.TransactionResult === "tesSUCCESS") return true;
+    if (x.date != null && x.date < since) return false;
+  }
+  return false;
 }
 export function markUsed(proposal) { proposal.used = true; return proposal; }
 /* Every transaction type the treasury may ever send. Anything else (AccountDelete, Batch, CheckCreate, payment
@@ -144,6 +151,16 @@ export async function proposalPostedAt(client, account, proposalId, o = {}) {
     }
     marker = r.result.marker; if (!marker) break;
   }
+  if (marker) {
+    // outside round (Dec 22): past the read limit (strangers can fill any history), the account's own chain is read
+    found = null;
+    for (const t of await ownNewestOr(client, account, "history too long to find when this proposal was posted")) {
+      const x = t.tx_json;
+      if (sinceMs && x.date != null && x.date < since) return found;
+      if (!x.Memos || t.meta.TransactionResult !== "tesSUCCESS") continue;
+      try { const m = JSON.parse(xrpl.convertHexToString(x.Memos[0].Memo.MemoData)); if (m.t === "gov-proposal" && m.p === proposalId && x.date != null) found = (x.date + 946684800) * 1000; } catch (_) { /* not a proposal memo */ }
+    }
+  }
   return found;
 }
 /** The board is whoever the LEDGER's signer list says, at board weight — never a list someone hands the gatekeeper. */
@@ -160,7 +177,8 @@ export async function votesFromLedger(client, boardAddresses, proposalId) {
     // read every page: anyone can send a member hundreds of tiny payments to push their vote off the first page
     const txs = []; let marker;
     for (let page = 0; ; page++) {
-      if (page >= 25) throw new Error(`board member ${m}'s history is too long to read every vote (fail closed)`);
+      // outside round (Dec 22): past the read limit (strangers can fill any history), the member's own chain is read
+      if (page >= 25) { txs.length = 0; txs.push(...await ownNewestOr(client, m, `board member ${m}'s history is too long to read every vote`)); break; }
       let r; try { r = await client.request({ command: "account_tx", account: m, limit: 200, marker }); } catch (_) { break; }
       txs.push(...(r.result.transactions || [])); marker = r.result.marker; if (!marker) break;
     }
@@ -487,6 +505,15 @@ export async function lapsedMembers(client, board, treasury, nowMs = Date.now(),
         if ((x.Memos || []).some(mm => { const j = memoJson(mm); return j && j.t === "board-alive" && j.for === treasury; })) { alive = true; break; } }
       marker = r.result.marker; if (!marker) proven = true;
     }
+    if (!alive && !proven) {
+      // outside round (Dec 22): past the read limit, the member's own chain shows whether it sent a heartbeat (before,
+      // a filled history kept a member counted as present for ever, so no lapsed member could be replaced). If the
+      // chain can't be read either, the member still counts as present (spam can't fake an absence)
+      let own = null; try { own = await ownNewestOr(client, m, "history too long"); } catch (_) { /* counts as present */ }
+      if (own) { proven = true; for (const t of own) { const x = t.tx_json; if (x.date != null && x.date < since) break;
+        if (t.meta.TransactionResult !== "tesSUCCESS") continue;
+        if ((x.Memos || []).some(mm => { const j = memoJson(mm); return j && j.t === "board-alive" && j.for === treasury; })) { alive = true; break; } } }
+    }
     if (!alive && proven) out.push(m);
   }
   return out;
@@ -540,6 +567,15 @@ export async function recipientsFromLedger(client, treasury, { nowMs = Date.now(
     }
     marker = r.result.marker; if (!marker) break;
   }
+  if (marker) {
+    // outside round (Dec 22): past the read limit (strangers can fill any history), the treasury's own chain is read,
+    // so an older addition isn't simply left out
+    events.length = 0;
+    for (const t of await ownNewestOr(client, treasury, "the treasury's history is too long to read every recipient change")) {
+      const x = t.tx_json; if (x.date == null || t.meta.TransactionResult !== "tesSUCCESS") continue;
+      for (const m of x.Memos || []) { const j = memoJson(m); if (j && j.t === "gov-recipients") events.push({ at: (x.date + 946684800) * 1000, add: j.add || [], remove: j.remove || [] }); }
+    }
+  }
   const out = new Map();   // address -> effective time
   for (const e of events.sort((a, b) => a.at - b.at)) { for (const a of e.add) out.set(a, e.at + coolDays * 86400e3); for (const a of e.remove) out.delete(a); }
   return new Set([...out].filter(([, at]) => at <= nowMs).map(([a]) => a));
@@ -559,7 +595,16 @@ export async function tradedFromLedger(client, account, days = 30, nowMs = Date.
     }
     marker = r.result.marker; if (!marker) return out;
   }
-  throw new Error("history too long to total the last " + days + " days of trades (fail closed)");
+  // outside round (Dec 22): past the read limit (strangers can fill any history), the account's own chain is read
+  const out2 = Object.create(null);
+  for (const t of await ownNewestOr(client, account, "history too long to total the last " + days + " days of trades")) {
+    const x = t.tx_json; if (x.date == null) continue;
+    if (x.date < since) return out2;
+    if (t.meta.TransactionResult !== "tesSUCCESS") continue;
+    const a = what === "lock" ? (x.TransactionType === "EscrowCreate" && x.Destination === account ? x.Amount : null) : (x.TransactionType === "OfferCreate" ? x.TakerGets : null);
+    if (a == null) continue; const k = assetKey(a); out2[k] = (out2[k] || 0) + amountValue(a);
+  }
+  return out2;
 }
 /** Sum what left the treasury in the last `days`, per asset, from the ledger (payouts and payout escrows). */
 export async function outflowFromLedger(client, account, days = 30, nowMs = Date.now(), pages = 500) {
@@ -576,7 +621,17 @@ export async function outflowFromLedger(client, account, days = 30, nowMs = Date
     }
     marker = r.result.marker; if (!marker) return out;
   }
-  throw new Error("history too long to total the last " + days + " days of outflows (fail closed)");
+  // outside round (Dec 22): past the read limit (strangers can fill any history), the account's own chain is read
+  const out2 = Object.create(null);
+  for (const t of await ownNewestOr(client, account, "history too long to total the last " + days + " days of outflows")) {
+    const x = t.tx_json, m = t.meta; if (x.date == null) continue;
+    if (x.date < since) return out2;
+    if (m.TransactionResult !== "tesSUCCESS") continue;
+    const outflow = x.TransactionType === "Payment" && x.Destination !== account ? (m.delivered_amount || x.Amount || x.DeliverMax)
+      : x.TransactionType === "EscrowCreate" && x.Destination !== account ? x.Amount : null;
+    if (outflow && outflow !== "unavailable") { const k = assetKey(outflow); out2[k] = (out2[k] || 0) + amountValue(outflow); }
+  }
+  return out2;
 }
 
 /* ---------- the gatekeeper key: 2-of-3 threshold signing (FROST(Ed25519, SHA-512), RFC 9591) ----------

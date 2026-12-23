@@ -15,6 +15,7 @@
 // Part of XRPL Building Blocks (open tools for transparent organizations on the XRP Ledger). Standalone: copy this one file.
 // Needs: npm install xrpl   (tested with xrpl 5.4.0). Works in Node 18+ and modern browsers.
 import * as xrpl from "xrpl";
+import { ownNewestOr } from "./own-newest.js";
 
 /** Most a transaction may pay in fees (0.5 XRP); normal fees are about 0.00001 XRP. */
 export const MAX_FEE_DROPS = 500000;
@@ -228,6 +229,15 @@ export async function lapsedFromLedger(client, members, treasury, { nowMs = Date
         if (x.Account !== m || (t.meta && t.meta.TransactionResult !== "tesSUCCESS")) continue;
         try { if ((x.Memos || []).some(mm => { const j = JSON.parse(xrpl.convertHexToString(mm.Memo.MemoData)); return j.t === "board-alive" && j.for === treasury; })) { alive = true; break; } } catch (_) {} }
       marker = r.result.marker; if (!marker) proven = true;
+    }
+    if (!alive && !proven) {
+      // outside round (Dec 22): past the read limit, the member's own chain shows whether it sent a heartbeat (before,
+      // a filled history kept a member counted as present for ever). If that can't be read either, it still counts
+      // as present (spam can't fake an absence)
+      let own = null; try { own = await ownNewestOr(client, m, "history too long"); } catch (_) { /* counts as present */ }
+      if (own) { proven = true; for (const t of own) { const x = t.tx_json; if (x.date != null && x.date < since) break;
+        if (t.meta.TransactionResult !== "tesSUCCESS") continue;
+        try { if ((x.Memos || []).some(mm => { const j = JSON.parse(xrpl.convertHexToString(mm.Memo.MemoData)); return j.t === "board-alive" && j.for === treasury; })) { alive = true; break; } } catch (_) { /* not a heartbeat */ } } }
     }
     if (!alive && proven) out.push(m);
   }

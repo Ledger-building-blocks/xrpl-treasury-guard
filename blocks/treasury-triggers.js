@@ -132,7 +132,11 @@ async function publisherHistory(client, publisher, maxPages = 20) {
       out.push({ L: t.ledger_index ?? tx.ledger_index, hash: t.hash || tx.hash, tx }); }
     marker = r.marker; if (!marker) return out;
   }
-  throw new Error("publisher's history is too long to check completely");
+  // outside round (Dec 22): past the read limit (strangers can fill any history), the publisher's own chain is read
+  // (own-newest.js, loaded only here; without it this fails closed as before)
+  const ownNewestOr = (await import("./own-newest.js")).ownNewestOr;
+  const own = await ownNewestOr(client, publisher, "publisher's history is too long to check completely");
+  return own.filter(t => t.meta.TransactionResult === "tesSUCCESS").map(t => ({ L: t.ledger_index, hash: t.hash, tx: t.tx_json }));
 }
 async function oneTryOnly(client, publisher, kind, myCommit, myCommitLedger, myTarget) {
   const hist = await publisherHistory(client, publisher), rounds = [], reveals = new Set();
