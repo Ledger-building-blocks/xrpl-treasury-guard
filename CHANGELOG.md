@@ -2,6 +2,13 @@
 
 Every fix here was found by a round of deliberate attacks against the code, run after the previous round's fixes. Holes are listed only after they're fixed, and each fix comes with a test that proves it.
 
+## Packaging: a way in for new readers (no change to any block)
+
+- **Status line.** The README now says at the top that this is Testnet only and has not been audited.
+- **5-minute quickstart.** `docs/quickstart.md` and `examples/treasury-quickstart.mjs` set up a guarded treasury on Testnet, show two refusals and one honest payout, and say plainly what the quickstart shortens (the wait is back-dated, the votes are handed over, the gatekeeper runs in one process).
+- **One claim softened.** The README said the mutation sweep switched off each rule. That was not verified for every rule, so it now says coverage is still being filled in.
+- A live browser demo of the same flow is in the main repository: https://ledger-building-blocks.github.io/xrpl-building-blocks/demo.html
+
 ## Round 82 (December 2026): garbage in
 
 A sweep before more add-ons are opened up: every exported function of every block was called with hostile arguments and hostile servers. About 7,000 calls. No function hung, poisoned `Object.prototype`, or answered "yes" to garbage where that would matter.

@@ -2,7 +2,14 @@
 
 [![tests](https://github.com/Ledger-building-blocks/xrpl-treasury-guard/actions/workflows/test.yml/badge.svg)](https://github.com/Ledger-building-blocks/xrpl-treasury-guard/actions/workflows/test.yml)
 
+> **Status: Testnet only. Not audited.** These blocks have been attacked on purpose, many times, and every hole found was fixed and written up in the changelog. That is not a security audit, and no outside auditor has reviewed this code yet. Don't put real money through it.
+
 A shared treasury on the XRP Ledger that no small group of people, and no single stolen key, can drain.
+
+## Try it
+
+- **In your browser:** [live Testnet demo](https://ledger-building-blocks.github.io/xrpl-building-blocks/demo.html). A treasury is set up on the test network, two attempts to drain it are refused, and one honest payout goes through.
+- **On your computer:** the [5-minute Testnet quickstart](docs/quickstart.md) runs the same flow as code you can read and change.
 
 ## Why this exists
 
@@ -39,7 +46,7 @@ Set up a treasury with `gateSignerList()` and check it with `readLockdown()` + `
 
 - Draining attempts and copies of real incidents.
 - Random-input stress tests.
-- A mutation sweep that switches each rule off to prove a test notices.
+- A mutation sweep that switches rules off one at a time to confirm a test notices. Coverage of every rule is still being filled in.
 - Races, setup time bombs and config mistakes.
 
 ## Where this can go next
