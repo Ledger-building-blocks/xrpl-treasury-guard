@@ -42,7 +42,7 @@ export const MAX_FEE_DROPS = 500000;
 async function submit(client, wallet, tx) {
   const prepared = await client.autofill(tx);
   // a congested network or a lying server can ask for a huge fee: refuse above the limit instead of paying it
-  if (!(Number(prepared.Fee) <= MAX_FEE_DROPS)) throw new Error(`fee ${prepared.Fee} drops is above the ${MAX_FEE_DROPS}-drop limit: the network is congested or the server is misbehaving; try again later`);
+  if (!(/^\d{1,12}$/.test(String(prepared.Fee)) && Number(prepared.Fee) <= MAX_FEE_DROPS)) throw new Error(`fee ${prepared.Fee} drops is above the ${MAX_FEE_DROPS}-drop limit: the network is congested or the server is misbehaving; try again later`);
   const signed = wallet.sign(prepared);
   let res;
   try { res = await client.submitAndWait(signed.tx_blob); }
@@ -58,7 +58,10 @@ const toRipple = ms => Math.floor(ms / 1000) - RIPPLE_EPOCH;
 
 /** Plan a ladder: equal slices unlocking one per period. Amounts are numbers in the asset's units. */
 export function planLadder(total, startMs = Date.now(), o = VAULT_DEFAULTS) {
-  if (!(total > 0) || !Number.isFinite(total)) throw new Error("ladder total must be a positive number");
+  if (!(typeof total === "number" && total > 0) || !Number.isFinite(total)) throw new Error("ladder total must be a positive number");
+  // outside review (Dec 24): 2.5 rungs planned three slices adding up to MORE than the total, and 0 rungs locked nothing
+  if (!o || !(Number.isInteger(o.rungs) && o.rungs >= 1 && o.rungs <= 120)) throw new Error("the number of rungs must be a whole number from 1 to 120");
+  if (!(typeof o.periodDays === "number" && Number.isFinite(o.periodDays) && o.periodDays > 0) || !(typeof o.cancelGraceDays === "number" && Number.isFinite(o.cancelGraceDays) && o.cancelGraceDays >= 0) || !(typeof startMs === "number" && Number.isFinite(startMs) && startMs > 0)) throw new Error("the ladder's period, grace time and start must be real, positive numbers");
   const slice = Math.floor(total / o.rungs * 1e6) / 1e6, rungs = [];
   for (let i = 0; i < o.rungs; i++) {
     const amount = i === o.rungs - 1 ? +(total - slice * (o.rungs - 1)).toFixed(6) : slice;
@@ -141,6 +144,10 @@ export function watchTreasury(txs, treasury, known = {}, o = VAULT_DEFAULTS) {
     if (ty === "TrustSet") alerts.push((tx.Flags & 0x00040000) || !(tx.Flags & 0x00020000) ? { level: "high", hash: t.hash, what: "A treasury trust line allows rippling (NoRipple cleared or not set): funds can be pulled out through it" } : { level: "low", hash: t.hash, what: "The treasury changed a trust line" });
     if (ty === "AccountSet" && tx.SetFlag === 8) alerts.push({ level: "high", hash: t.hash, what: "DefaultRipple turned on: funds can be pulled out through the treasury's trust lines" });
     if (!HANDLED.has(ty)) alerts.push({ level: "high", hash: t.hash, what: `Unusual transaction from the treasury: ${ty}${/^AMM|^NFToken|^PaymentChannel|^Batch$|^Delegate/.test(ty) ? " (can move or hand over treasury funds)" : ""}` });
+    // outside review (Dec 24): the size check below covered payments only, so ONE escrow of 90% of the treasury to a
+    // listed partner (a compromised or look-alike partner included) raised no alert at all. Every way out is sized now.
+    if (ty !== "Payment" && outflow(tx)) { const a = outflow(tx), v = amountValue(a), bal = holdings(assetKey(a));
+      if (bal && v >= o.largeOutflowShare * bal) alerts.push({ level: "high", hash: t.hash, what: `Large outflow by ${ty}: ${v} (≥ ${o.largeOutflowShare * 100}% of the treasury)` }); }
     if (ty === "Payment" && tx.Destination !== treasury) {
       const v = amountValue(tx.Amount || tx.DeliverMax), bal = holdings(assetKey(tx.Amount || tx.DeliverMax));
       if (bal && v >= o.largeOutflowShare * bal) alerts.push({ level: "high", hash: t.hash, what: `Large outflow: ${v} (≥ ${o.largeOutflowShare * 100}% of the treasury)` });

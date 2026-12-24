@@ -39,5 +39,6 @@ export function makeTreasury({ recipients = [], balances = { XRP: 1e9 }, gate = 
 /** A proposal posted at t0 with the first `n` board members voting yes. */
 export async function approve(T, tx, { n = 5, t0 = Date.now() - 200 * 3600e3, disaster = null } = {}) {
   const prop = await gov.createProposal(tx, { reason: "test", nowMs: t0, disasterDeclaration: disaster });
-  return { x: gov.withProposal(tx, prop), prop, votes: T.B.slice(0, n).map(m => ({ member: m, proposalId: prop.id, approve: true })), t0 };
+  // each yes is cast an hour after the proposal went public, in board order
+  return { x: gov.withProposal(tx, prop), prop, votes: T.B.slice(0, n).map((m, i) => ({ member: m, proposalId: prop.id, approve: true, atMs: t0 + 3600e3 + i * 1000 })), t0 };
 }

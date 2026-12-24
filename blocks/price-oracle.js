@@ -31,7 +31,7 @@ async function afterError(client, hash, lastLedger, e) {
 async function submit(client, wallet, tx) {
   const prepared = await client.autofill(tx);
   // a congested network or a lying server can ask for a huge fee: refuse above the limit instead of paying it
-  if (!(Number(prepared.Fee) <= MAX_FEE_DROPS)) throw new Error(`fee ${prepared.Fee} drops is above the ${MAX_FEE_DROPS}-drop limit: the network is congested or the server is misbehaving; try again later`);
+  if (!(/^\d{1,12}$/.test(String(prepared.Fee)) && Number(prepared.Fee) <= MAX_FEE_DROPS)) throw new Error(`fee ${prepared.Fee} drops is above the ${MAX_FEE_DROPS}-drop limit: the network is congested or the server is misbehaving; try again later`);
   const signed = wallet.sign(prepared);
   let res;
   try { res = await client.submitAndWait(signed.tx_blob); }
@@ -90,7 +90,7 @@ export async function medianPrice(client, base, quote, oracles, { minProviders =
 export const DEFAULT_STABLES = ["RLUSD.rMxCKbEDwqr76QuheSUMdEGf4B9xJ8m5De", "524C555344000000000000000000000000000000.rMxCKbEDwqr76QuheSUMdEGf4B9xJ8m5De"];
 export function valueHoldings(holdings, prices, stables = DEFAULT_STABLES) {
   let total = 0; const missing = [];
-  for (const [s, q] of Object.entries(holdings)) { const p = stables.includes(s) ? 1 : prices[s]; if (!(Number.isFinite(p) && p > 0) || !Number.isFinite(q)) missing.push(s); else total += q * p; }
+  for (const [s, q] of Object.entries(holdings)) { const p = stables.includes(s) ? 1 : prices[s]; if (!(Number.isFinite(p) && p > 0) || !(typeof q === "number" && Number.isFinite(q) && q >= 0)) missing.push(s); else total += q * p; }   // a negative or unreadable holding is reported, never netted off the total (outside review, Dec 24)
   return { total, missing };
 }
 /** Dip-protected value: the lower of today's value and the trailing average. */

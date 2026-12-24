@@ -59,6 +59,9 @@ function split(secret, n, k) {
   return sh.map(s => ({ x: s.x, y: toHex(s.y) }));
 }
 export function combine(shares) {
+  // outside review (Dec 24): the same share handed in twice used to give back a plausible-looking WRONG secret
+  if (!Array.isArray(shares) || shares.length < 2 || shares.some(s => !s || !Number.isInteger(s.x) || s.x < 1 || s.x > 255 || typeof s.y !== "string" || !/^([0-9a-f]{2})+$/i.test(s.y) || s.y.length !== shares[0].y.length)) throw new Error("combine needs at least two well-formed shares of the same length");
+  if (new Set(shares.map(s => s.x)).size !== shares.length) throw new Error("the same share was given more than once: every share must have a different number");
   const ys = shares.map(s => fromHex(s.y)), out = new Uint8Array(ys[0].length);
   for (let b = 0; b < out.length; b++) { let acc = 0;
     for (let i = 0; i < shares.length; i++) { let num = 1, den = 1; for (let j = 0; j < shares.length; j++) if (i !== j) { num = gmul(num, shares[j].x); den = gmul(den, shares[i].x ^ shares[j].x); } acc ^= gmul(ys[i][b], gdiv(num, den)); }

@@ -30,7 +30,7 @@ const LOCK = { objects: [], domain: "example.test", nftMinter: null, flags: (0x0
 
 async function approve(tx, { votes = 5, disaster = null } = {}) {
   const prop = await gov.createProposal(tx, { reason: "round 4", nowMs: t0, disasterDeclaration: disaster });
-  return { x: gov.withProposal(tx, prop), prop, votes: B.slice(0, votes).map(m => ({ member: m, proposalId: prop.id, approve: true })) };
+  return { x: gov.withProposal(tx, prop), prop, votes: B.slice(0, votes).map((m, i) => ({ member: m, proposalId: prop.id, approve: true, atMs: t0 + 3600e3 + i * 1000 })) };
 }
 async function passes(tx, { votes = 5, disaster = null, spending = SP(), hours = 200, extra = {} } = {}) {
   const a = await approve(tx, { votes, disaster });

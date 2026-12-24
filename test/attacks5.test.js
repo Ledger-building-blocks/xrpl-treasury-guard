@@ -104,7 +104,7 @@ await attack("alarms", "No alarm: DefaultRipple turned on", async () =>
   vault.watchTreasury([{ hash: "D", tx_json: { Account: tr, TransactionType: "AccountSet", SetFlag: 8 } }], tr, known).filter(a => a.level === "high").length === 0);
 
 /* ---------- honest use ---------- */
-await control("Open a trust line with NoRipple set", () => passes({ TransactionType: "TrustSet", Account: tr, LimitAmount: { ...RL, value: "1000000000" }, Flags: 0x00020000 }, { n: 4 }));
+await control("Open a trust line with NoRipple set, to a token on the treasury's approved list", () => passes({ TransactionType: "TrustSet", Account: tr, LimitAmount: { ...RL, value: "1000000000" }, Flags: 0x00020000 }, { n: 4, extra: { allowedTrustLines: [RLKEY] } }));
 await control("Lock a ladder slice that unlocks next month and can be cancelled 6 months later", () =>
   passes({ TransactionType: "EscrowCreate", Account: tr, Destination: tr, Amount: drops(80000), FinishAfter: rnow + 30 * 86400, CancelAfter: rnow + 210 * 86400 }, { n: 4 }));
 await control("Fill-or-kill trade of 5% at the oracle price", () => passes({ TransactionType: "OfferCreate", Account: tr, TakerGets: drops(50000), TakerPays: { ...RL, value: "99500" }, Flags: 0x00040000 }, { n: 4 }));

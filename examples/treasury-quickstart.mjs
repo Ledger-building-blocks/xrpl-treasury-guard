@@ -58,12 +58,13 @@ try {
   const info = await client.request({ command: "account_info", account: treasury.address, ledger_index: "validated" });
   const facts = postedAtMs => ({ postedAtMs, gatekeeper: gatekeeper.address, lockdown, treasury: treasury.address, officialDomain: "example.test",
     spending: { balances: { XRP: Number(info.result.account_data.Balance) / 1e6 }, spent30d: {}, recipients: new Set([payee.address]) } });
-  const fourYes = proposal => board.slice(0, 4).map(b => ({ member: b.address, proposalId: proposal.id, approve: true }));
+  // atMs is the time each vote was cast. A vote with no time doesn't count.
+  const fourYes = (proposal, castAt) => board.slice(0, 4).map((b, i) => ({ member: b.address, proposalId: proposal.id, approve: true, atMs: castAt + i * 1000 }));
   const boardAddresses = board.map(b => b.address);
 
   step(5, "Attack: propose a payout, get 4 yes votes, and ask the gatekeeper to co-sign straight away");
   const fresh = await G.createProposal(payout, { reason: "Quickstart payout: 1 test XRP", nowMs: Date.now() });
-  const early = await G.gateCheck(G.withProposal(payout, fresh), fresh, fourYes(fresh), boardAddresses, facts(Date.now()));
+  const early = await G.gateCheck(G.withProposal(payout, fresh), fresh, fourYes(fresh, Date.now() - 5000), boardAddresses, facts(Date.now()));
   if (early.ok) throw new Error("expected the gatekeeper to refuse");
   console.log(`   refused by the gatekeeper: ${early.reasons.join("; ")}`);
 
@@ -76,7 +77,7 @@ try {
   // handed to them here; a real service reads the votes and the treasury's state from the ledger itself.
   const services = gatekeeper.shares.map(share => new G.GateService(share, gatekeeper.public, { fresh: true, trustCaller: G.TESTS_ONLY }));
   const paid = await G.submitGated(client, G.withProposal(payout, proposal), board.slice(0, 4), [services[0], services[2]], gatekeeper.public,
-    { proposal, votes: fourYes(proposal), board: boardAddresses, opts: facts(postedAt) });
+    { proposal, votes: fourYes(proposal, postedAt + HOUR), board: boardAddresses, opts: facts(postedAt) });
   if (!paid.ok) throw new Error("expected the payout to go through: " + JSON.stringify(paid));
   console.log("   paid: 4 board members and 2 of the gatekeeper's 3 services signed");
   link(paid.hash);

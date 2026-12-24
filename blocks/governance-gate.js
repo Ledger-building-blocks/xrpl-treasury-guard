@@ -185,10 +185,11 @@ export async function votesFromLedger(client, boardAddresses, proposalId) {
     for (const t of txs) {
       const x = t.tx_json || t.tx; if (!x || x.Account !== m || !x.Memos) continue;
       if (t.meta && t.meta.TransactionResult && t.meta.TransactionResult !== "tesSUCCESS") continue;
-      try { const v = JSON.parse(xrpl.convertHexToString(x.Memos[0].Memo.MemoData)); if (v.t === "gov-vote" && v.p === proposalId) out.push({ member: m, proposalId, approve: v.v === 1, atMs: x.date != null ? (x.date + 946684800) * 1000 : 0 }); } catch (_) {}
+      try { const v = JSON.parse(xrpl.convertHexToString(x.Memos[0].Memo.MemoData)); if (v.t === "gov-vote" && v.p === proposalId) out.push({ member: m, proposalId, approve: v.v === 1, atMs: x.date != null ? (x.date + 946684800) * 1000 : 0, seq: Number.isInteger(x.Sequence) ? x.Sequence : null }); } catch (_) {}
     }
   }
-  return out.sort((a, b) => a.atMs - b.atMs);
+  // oldest first. Two votes from one member inside the same ledger share a time; the account's own sequence number orders them
+  return out.sort((a, b) => a.atMs - b.atMs || (a.seq ?? 0) - (b.seq ?? 0));
 }
 /** A vote is a ledger memo from a board member's own account; this builds it. */
 export const voteMemo = (proposalId, approve) => [{ Memo: { MemoData: xrpl.convertStringToHex(JSON.stringify({ t: "gov-vote", p: proposalId, v: approve ? 1 : 0 })) } }];
@@ -198,7 +199,9 @@ export const voteMemo = (proposalId, approve) => [{ Memo: { MemoData: xrpl.conve
    alreadyExecuted: pass the result of executedOnLedger() so a used proposal is refused even after a restart. */
 /* Nothing in the proposal record is trusted: its id is recomputed from the transaction, its kind is recomputed, and the
    waiting period starts at postedAtMs, the time the proposal appeared ON THE LEDGER (see proposalPostedAt). Each board
-   member's LATEST vote counts (pass atMs on votes, or list them oldest first). */
+   member's LATEST vote counts. Every vote must carry atMs, the ledger time it was cast (votesFromLedger supplies it): a vote
+   with no time can't be shown to come after the public posting or to have stayed public, so it doesn't count. Tests that
+   hand votes over directly can pass opts.untimedVotes: TESTS_ONLY to get the old listed-oldest-first behaviour. */
 export async function gateCheck(tx, proposal, votes, board, opts = {}) {
   const { nowMs = Date.now(), vetoed = false, disasterVerified = false, alreadyExecuted = false, postedAtMs = null } = opts;
   const reasons = [];
@@ -218,13 +221,19 @@ export async function gateCheck(tx, proposal, votes, board, opts = {}) {
   if (postedAtMs != null && nowMs < waitUntil) reasons.push(`waiting period not over (${Math.ceil((waitUntil - nowMs) / 3600e3)} h left)`);
   if (kind === "disasterPayout" && !disasterVerified) reasons.push("disaster declaration not verified, so the short wait doesn't apply");
   const latest = new Map(), postedFrom = postedAtMs != null ? Math.max(postedAtMs, proposal.createdMs) : null;
-  let early = 0;
-  [...votes].map((v, i) => ({ ...v, _o: v.atMs != null ? v.atMs : i })).sort((a, b) => a._o - b._o)
+  let early = 0, untimed = 0; const untimedOk = opts.untimedVotes === TESTS_ONLY;
+  [...votes].map((v, i) => ({ ...v, _o: v.atMs != null ? v.atMs : i, _i: i })).sort((a, b) => a._o - b._o || (a.seq ?? a._i) - (b.seq ?? b._i))
     .forEach(v => { if (v.proposalId !== proposal.id || !board.includes(v.member)) return;
+      // outside review (Dec 24): a vote with no ledger time used to skip both the "cast before it was public" rule and the
+      // stay-public period, silently. Now it simply doesn't count (everything else here already failed closed on missing facts)
+      if (!Number.isFinite(v.atMs) && !untimedOk) { untimed++; return; }
       // a vote cast before the proposal was public was arranged out of sight: it doesn't count
       if (v.atMs != null && postedFrom != null && v.atMs < postedFrom) { early++; return; }
-      latest.set(v.member, { yes: v.approve === true, atMs: v.atMs }); });   // only an explicit yes counts (not "no", 1, or any other truthy value)
+      // two votes from one member at the same moment with nothing to order them: a yes that may have been taken back is not a yes
+      const was = latest.get(v.member), tie = was && Number.isFinite(v.atMs) && was.atMs === v.atMs && (v.seq == null || was.seq == null || v.seq === was.seq);
+      latest.set(v.member, { yes: v.approve === true && !(tie && !was.yes), atMs: v.atMs, seq: v.seq }); });   // only an explicit yes counts (not "no", 1, or any other truthy value)
   const yesVotes = [...latest.values()].filter(v => v.yes), yes = yesVotes.length;
+  if (untimed) reasons.push(`${untimed} vote(s) carry no ledger time and don't count`);
   if (early) reasons.push(`${early} vote(s) were cast before the proposal was posted publicly and don't count`);
   if (yes < BOARD_VOTES_NEEDED[kind]) reasons.push(`board approvals ${yes} of ${BOARD_VOTES_NEEDED[kind]} needed`);
   // last-second approvals: once the deciding vote is in, the approved proposal must stay public for a while before it
@@ -279,7 +288,8 @@ function policyReasons(tx, kind, yes, o) {
   // a transaction that removes a setup time bomb must still go through while the bomb makes everything else refuse
   r.push(...lockdownIssues(o.lockdown, o.gatekeeper, GATE_LAYOUT, { officialDomain: o.officialDomain, allowedPreauth: o.allowedPreauth }).filter(x => !(cleanup && x.startsWith(OPEN))).map(x => "treasury not locked down: " + x));
   if (o.strict && (tx.Fee == null || tx.LastLedgerSequence == null || o.currentLedger == null)) r.push("signing needs the fee, an expiry (LastLedgerSequence) and the current ledger");
-  if (tx.Fee != null && !(Number(tx.Fee) <= Lm.maxFeeDrops)) r.push(`fee ${tx.Fee} drops is over the ${Lm.maxFeeDrops}-drop cap`);
+  if (tx.Fee != null && !/^\d{1,12}$/.test(String(tx.Fee))) r.push(`fee ${String(tx.Fee).slice(0, 20)} isn't a plain whole number of drops`);
+  else if (tx.Fee != null && !(Number(tx.Fee) <= Lm.maxFeeDrops)) r.push(`fee ${tx.Fee} drops is over the ${Lm.maxFeeDrops}-drop cap`);
   if (o.currentLedger != null && tx.LastLedgerSequence != null && tx.LastLedgerSequence > o.currentLedger + Lm.maxLedgerWindow) r.push("expires too far in the future");
   if (o.currentLedger != null && tx.LastLedgerSequence == null) r.push("must expire: LastLedgerSequence required");
   const amt = tx.Amount !== undefined ? tx.Amount : tx.DeliverMax;
@@ -305,6 +315,13 @@ function policyReasons(tx, kind, yes, o) {
   }
   if (tx.TransactionType === "TrustSet") {
     if (!(tx.Flags & 0x00020000) || (tx.Flags & 0x00040000)) r.push("treasury trust lines must set NoRipple (otherwise outsiders can ripple funds out through the treasury)");
+    // outside review (Dec 24): the line itself was never looked at, so the gate would sign an unlimited line to any token,
+    // a look-alike included. A line may only be opened to a token on the configured list (allowedTrustLines:
+    // ["USD.rIssuer..."], same form as assetKey); closing a line (limit 0) is always allowed.
+    const la = tx.LimitAmount, lim = la && typeof la === "object" && typeof la.value === "string" && /^\d+(\.\d+)?$/.test(la.value) ? Number(la.value) : NaN;
+    if (!la || typeof la !== "object" || typeof la.currency !== "string" || typeof la.issuer !== "string" || !Number.isFinite(lim)) r.push("a trust line must state its token (currency and issuer) and a plain limit");
+    else if (lim > 0 && !has(o.allowedTrustLines, assetKey(la))) r.push(`the treasury may only open trust lines to tokens on its approved list (${String(la.currency).slice(0, 40)} from ${la.issuer} isn't on it)`);
+    if (tx.QualityIn != null || tx.QualityOut != null) r.push("trust line quality settings aren't allowed");
   }
   if (tx.TransactionType === "AccountSet" && tx.SetFlag === 8) r.push("DefaultRipple would let outsiders ripple funds out through the treasury");
   if (tx.TransactionType === "AccountSet" && INCOMING_ASF[tx.ClearFlag]) r.push(`turning off the ${INCOMING_ASF[tx.ClearFlag]} would let anyone flood the treasury's history`);
@@ -393,6 +410,8 @@ export function signerListIssues(l, gatekeeper, allowedGatekeepers = [], L = GAT
   const okGate = new Set([gatekeeper, ...allowedGatekeepers].filter(Boolean));
   if (gates.length !== 1 || !okGate.has(gates[0].Account)) r.push("the signer list must keep the approved gatekeeper");
   if (gates.length + b.length + rc.length !== E.length) r.push("every signer must have the board, gatekeeper or custodian weight");
+  // outside review (Dec 24): seats were counted, not people. The ledger refuses a repeated signer, and so does this check now
+  if (new Set(E.map(e => e.Account)).size !== E.length) r.push("the same account is listed more than once (each signer is one seat)");
   if (b.length < 5 || b.length > L.board) r.push(`the board must have 5 to ${L.board} members`);
   if (rc.length > L.recovery || auditGateLayout({ ...L, board: b.length, recovery: rc.length }).length) r.push("the new list breaks a safety promise of the layout");
   return r;
@@ -804,10 +823,10 @@ export class GateService {
      its own clock) and ignores whatever the coordinator claims. Only the proposal text and the transaction come from
      the coordinator, and both are checked against each other. Optional: valueOf (oracle prices), verifyDisaster,
      isVetoed, approvedConditions, allowedGatekeepers, limits. trustCaller: true is for tests only. */
-  constructor(share, gate, { name, log, fresh = false, client, treasury, networkId, officialDomain, allowedPreauth, sharedFunders, valueOf, verifyDisaster, isVetoed, approvedConditions, allowedGatekeepers, limits, trustCaller = false } = {}) {
+  constructor(share, gate, { name, log, fresh = false, client, treasury, networkId, officialDomain, allowedPreauth, allowedTrustLines, sharedFunders, valueOf, verifyDisaster, isVetoed, approvedConditions, allowedGatekeepers, limits, trustCaller = false } = {}) {
     this.id = share.id; this.secret = le2n(fromHex(share.secret)); this.gate = gate.public || gate; this.name = name || "service " + share.id;
-    this.nonces = new Map(); this.log = []; this.saved = log && !Array.isArray(log) ? log : null; this.warmFrom = fresh ? -Infinity : null;
-    Object.assign(this, { client, treasury, networkId, officialDomain, allowedPreauth, sharedFunders, valueOf, verifyDisaster, isVetoed, approvedConditions, allowedGatekeepers, limits, trustCaller });
+    this.nonces = new Map(); this.nonceAt = new Map(); this.log = []; this.saved = log && !Array.isArray(log) ? log : null; this.warmFrom = fresh ? -Infinity : null;
+    Object.assign(this, { client, treasury, networkId, officialDomain, allowedPreauth, allowedTrustLines, sharedFunders, valueOf, verifyDisaster, isVetoed, approvedConditions, allowedGatekeepers, limits, trustCaller });
     if (client && (!treasury || networkId == null)) throw new Error("an independent service needs the treasury address and the network it serves (networkId: 0 = mainnet)");
     // test mode believes whatever the coordinator says (Zodiac Roles, Nov 2026: one key with an overly broad policy moved
     // $6.45M with no owner signing). It must be asked for by name, never switched on with a stray `true`.
@@ -846,12 +865,16 @@ export class GateService {
       alreadyExecuted: await executedOnLedger(c, tr, proposal.id, { sinceMs: Math.min(proposal.createdMs, nowMs) - 86400e3 }),
       disasterVerified: proposal.disasterDeclaration ? await verifyDisasterFor(this.verifyDisaster, proposal.disasterDeclaration, prepared) : false,
       vetoed: this.isVetoed ? !!(await this.isVetoed(proposal)) : false,
-      valueOf: this.valueOf, approvedConditions: this.approvedConditions, allowedGatekeepers: this.allowedGatekeepers, limits: this.limits } };
+      valueOf: this.valueOf, approvedConditions: this.approvedConditions, allowedGatekeepers: this.allowedGatekeepers, allowedTrustLines: this.allowedTrustLines, limits: this.limits } };
   }
   /** Round 1: a fresh one-time nonce pair. Publish { id, key, D, E } to the coordinator. */
-  commit() { const d = randScalar(), e = randScalar(), key = toHex(n2le(randScalar()));
-    while (this.nonces.size >= 256) { const [k, v] = this.nonces.entries().next().value; v.fill(0n); this.nonces.delete(k); }   // bounded memory
-    this.nonces.set(key, [d, e]); return { id: this.id, key, D: toHex(penc(pmul(BASE, d))), E: toHex(penc(pmul(BASE, e))) }; }
+  commit() { const d = randScalar(), e = randScalar(), key = toHex(n2le(randScalar())), now = Date.now();
+    // bounded memory. Outside review (Dec 24): a full pool used to push out the OLDEST nonce, so 256 extra requests could
+    // knock out a signing round that was still waiting. Now only nonces past their 5-minute life are dropped, and a full
+    // pool refuses new requests instead: a flood can delay new rounds for a few minutes but can't cancel one in progress.
+    for (const [k, v] of this.nonces) if (now - (this.nonceAt.get(k) || 0) > 300e3 || now < (this.nonceAt.get(k) || 0)) { v.fill(0n); this.nonces.delete(k); this.nonceAt.delete(k); }
+    if (this.nonces.size >= 256) throw new Error(`${this.name}: too many signing rounds are waiting; try again in a few minutes`);
+    this.nonces.set(key, [d, e]); this.nonceAt.set(key, now); return { id: this.id, key, D: toHex(penc(pmul(BASE, d))), E: toHex(penc(pmul(BASE, e))) }; }
   /** Round 2: check everything, then return this service's piece of the signature. */
   /* One request at a time: two requests arriving together must not both pass the limits before either is written
      down (a race), so each waits for the one before it to finish. */
@@ -871,7 +894,7 @@ export class GateService {
     if (this.client) ({ votes, board, opts } = await this.readFacts(proposal, prepared));   // the coordinator's claims are ignored
     else if (!this.trustCaller) throw new Error(`${this.name}: needs its own ledger connection (client + treasury) to check the facts itself`);
     const mine = commits.find(c => c.id === this.id); if (!mine) throw new Error(`${this.name}: my commitment isn't in the list`);
-    const n = this.nonces.get(mine.key); this.nonces.delete(mine.key);   // burned now, even if anything below refuses
+    const n = this.nonces.get(mine.key); this.nonces.delete(mine.key); this.nonceAt.delete(mine.key);   // burned now, even if anything below refuses
     if (!n) throw new Error(`${this.name}: unknown or already-used nonce, refused`);
     if (mine.D !== toHex(penc(pmul(BASE, n[0]))) || mine.E !== toHex(penc(pmul(BASE, n[1])))) throw new Error(`${this.name}: my commitment was altered`);
     const now = opts.nowMs ?? Date.now(), cur = opts.currentLedger, txKey = xrpl.encodeForMultiSigning({ ...prepared, SigningPubKey: "" }, this.gate.address);

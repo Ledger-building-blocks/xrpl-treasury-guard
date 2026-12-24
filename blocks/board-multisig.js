@@ -41,7 +41,7 @@ async function afterError(client, hash, lastLedger, e) {
 async function submit(client, wallet, tx) {
   const prepared = await client.autofill(tx);
   // a congested network or a lying server can ask for a huge fee: refuse above the limit instead of paying it
-  if (!(Number(prepared.Fee) <= MAX_FEE_DROPS)) throw new Error(`fee ${prepared.Fee} drops is above the ${MAX_FEE_DROPS}-drop limit: the network is congested or the server is misbehaving; try again later`);
+  if (!(/^\d{1,12}$/.test(String(prepared.Fee)) && Number(prepared.Fee) <= MAX_FEE_DROPS)) throw new Error(`fee ${prepared.Fee} drops is above the ${MAX_FEE_DROPS}-drop limit: the network is congested or the server is misbehaving; try again later`);
   const signed = wallet.sign(prepared);
   let res;
   try { res = await client.submitAndWait(signed.tx_blob); }
@@ -111,13 +111,23 @@ export function buildSignerEntries({ board, recovery = [] }, o = SUCCESSION_DEFA
   const all = [...board.map(a => ({ a, w: o.boardWeight })), ...recovery.map(a => ({ a, w: o.recoveryWeight }))];
   if (new Set(all.map(x => x.a)).size !== all.length) throw new Error("a key can't appear twice in the signer list");
   if (all.length > 32) throw new Error("XRPL allows at most 32 signers");
+  // outside review (Dec 24): any quorum was accepted here. A quorum the recovery keys could reach alone broke this
+  // file's main promise, and one the whole list couldn't reach built a treasury nobody could ever sign for.
+  const whole = w => Number.isInteger(w) && w >= 1 && w <= 65535;
+  if (!whole(o.boardWeight) || (recovery.length && !whole(o.recoveryWeight)) || !Number.isInteger(o.quorum) || o.quorum < 2) throw new Error("weights and the quorum must be whole numbers (quorum at least 2)");
+  const boardSum = board.length * o.boardWeight, recSum = recovery.length * o.recoveryWeight;
+  if (boardSum + recSum < o.quorum) throw new Error(`these ${all.length} keys can never reach the quorum of ${o.quorum}: nobody could sign for the treasury`);
+  if (recSum >= o.quorum) throw new Error("the recovery keys could sign on their own with this quorum: recovery custodians alone must never be able to move money");
+  if (Math.max(o.boardWeight, recovery.length ? o.recoveryWeight : 0) >= o.quorum) throw new Error("one key alone could sign with this quorum");
   return { SignerQuorum: o.quorum, SignerEntries: all.map(x => ({ SignerEntry: { Account: x.a, SignerWeight: x.w } })) };
 }
 /** Would these keys meet the quorum? (pure check, same math the ledger does) */
 export function canSign(signerList, presentAddresses) {
-  const present = new Set(presentAddresses);
-  const weight = signerList.SignerEntries.reduce((s, e) => s + (present.has(e.SignerEntry.Account) ? e.SignerEntry.SignerWeight : 0), 0);
-  return { weight, quorum: signerList.SignerQuorum, ok: weight >= signerList.SignerQuorum };
+  const present = new Set(presentAddresses), seen = new Set(); let weight = 0, duplicate = false;
+  // each account counts once, as on the ledger (which refuses a list naming an account twice). Outside review (Dec 24):
+  // a proposed list naming one account twice at weight 5 used to report weight 10 for a single key.
+  for (const e of signerList.SignerEntries) { const a = e.SignerEntry.Account; if (seen.has(a)) { duplicate = true; continue; } seen.add(a); if (present.has(a)) weight += e.SignerEntry.SignerWeight; }
+  return { weight, quorum: signerList.SignerQuorum, ok: !duplicate && weight >= signerList.SignerQuorum, ...(duplicate ? { duplicate: true } : {}) };
 }
 /** A 7-member board: 4 of 7 normally; recovery needs at least 2 board members, so 1 bribed member + all custodians can't act. */
 export const SEVEN_MEMBER_LAYOUT = { boardWeight: 3, recoveryWeight: 2, quorum: 12, heartbeatDays: 30, missedBeforeReplace: 2, replaceWithinDays: 7 };
@@ -192,7 +202,15 @@ export function describeTx(tx, { currentList = null, knownAddresses = [] } = {})
       const now = new Map((currentList ? currentList.SignerEntries : []).map(e => [e.SignerEntry.Account, e.SignerEntry.SignerWeight]));
       const next = new Map((tx.SignerEntries || []).map(e => [e && e.SignerEntry ? e.SignerEntry.Account : "(malformed entry)", e && e.SignerEntry ? e.SignerEntry.SignerWeight : 0]));
       const added = [...next].filter(([a]) => !now.has(a)).map(([a, w]) => `${a} (weight ${w})`), removed = [...now.keys()].filter(a => !next.has(a));
-      return `CHANGE WHO CAN MOVE MONEY: quorum ${tx.SignerQuorum}; ` + (currentList ? `adds ${added.join(", ") || "nobody"}; removes ${removed.join(", ") || "nobody"}` : `full new list: ${[...next].map(([a, w]) => `${a} (weight ${w})`).join(", ")}`) + tail;
+      // outside review (Dec 24): only who was added or removed used to be named. Keeping every member but raising one
+      // signer's weight to the whole quorum hands that one key the treasury, and the summary said "adds nobody; removes
+      // nobody". Weight changes for members who stay, and the old quorum, are now part of what a person confirms.
+      const reweighted = [...next].filter(([a, w]) => now.has(a) && now.get(a) !== w).map(([a, w]) => `${a} (weight ${now.get(a)} → ${w})`);
+      const alone = [...next].filter(([, w]) => Number(w) >= Number(tx.SignerQuorum)).map(([a]) => a);
+      const dup = (tx.SignerEntries || []).length !== next.size ? "; THE SAME ACCOUNT IS LISTED MORE THAN ONCE" : "";
+      const was = currentList && currentList.SignerQuorum !== undefined && currentList.SignerQuorum !== tx.SignerQuorum ? ` (was ${currentList.SignerQuorum})` : "";
+      return `CHANGE WHO CAN MOVE MONEY: quorum ${tx.SignerQuorum}${was}; ` + (currentList ? `adds ${added.join(", ") || "nobody"}; removes ${removed.join(", ") || "nobody"}; changes the weight of ${reweighted.join(", ") || "nobody"}` : `full new list: ${[...next].map(([a, w]) => `${a} (weight ${w})`).join(", ")}`)
+        + (alone.length ? `; ONE KEY ALONE CAN NOW SIGN: ${alone.join(", ")}` : "") + dup + tail;
     }
     case "EscrowCreate": return `Lock ${amt(tx.Amount)} for ${tx.Destination === tx.Account ? "the treasury itself" : tx.Destination} until ${tx.FinishAfter ? new Date((tx.FinishAfter + 946684800) * 1000).toISOString().slice(0, 10) : "a condition is met"}${tx.Condition ? " (needs a secret)" : ""}${tx.CancelAfter ? ", cancellable after " + new Date((tx.CancelAfter + 946684800) * 1000).toISOString().slice(0, 10) : ", NEVER cancellable"}${tail}`;
     case "EscrowCancel": return `Cancel a locked slice (owner ${tx.Owner}, #${tx.OfferSequence}) back to the treasury${tail}`;

@@ -29,7 +29,8 @@ await attack("buried votes", "Anyone sends a board member 300 tiny payments, pus
   return (await gov.votesFromLedger(c, [m], pid)).length === 0; });
 
 await control("Votes spread over the waiting period (the last one 30 hours ago) pass", async () => (await check([now - 90 * H, now - 60 * H, now - 40 * H, now - 30 * H])).ok);
-await control("Votes without times (tests and tools that don't record them) still count as before", async () => { const r = await check([undefined, undefined, undefined, undefined]); if (!r.ok && process.env.WHY) console.log(r.reasons); return r.ok; });
+// (Dec 24, outside review: votes without times used to count "as before", which quietly skipped both rules above. They no longer count; see round 84.)
+await control("Votes without times don't count, and the refusal says so", async () => { const r = await check([undefined, undefined, undefined, undefined]); return !r.ok && r.reasons.some(x => /no ledger time/.test(x)); });
 const t = results.filter(v => v !== "BLOCKED").length, b = controls.filter(x => !x).length;
 console.log(`\n${results.length} round-74 attacks: ${results.length - t} blocked, ${t} got through · ${controls.length} honest checks: ${controls.length - b} work`);
 process.exit(t || b ? 1 : 0);
