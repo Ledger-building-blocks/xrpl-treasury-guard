@@ -83,6 +83,18 @@ const memoType = m => { const j = memoJson(m); return j && j.t; };
 export const execMemo = proposalId => [{ Memo: { MemoData: xrpl.convertStringToHex(JSON.stringify({ t: "gov-exec", p: proposalId })) } }];
 export function withProposal(tx, proposal) { return { ...tx, Memos: [...(tx.Memos || []).filter(m => memoType(m) !== "gov-exec"), ...execMemo(proposal.id)] }; }
 function execMemoOf(tx) { const ex = (tx.Memos || []).filter(m => memoType(m) === "gov-exec"); return ex.length === 1 ? memoJson(ex[0]).p : null; }
+/* A history that simply ends proves nothing: many servers keep only recent ledgers, and then an old payout is missing
+   without a word (round 85). So when a read reaches the end, either the account's creation was in it, or the server's
+   oldest ledger must be older than the time asked about. (A real server always says which ledger that is.) */
+async function reachesBack(client, account, r, since, what) {
+  const list = r.result.transactions || [], last = list[list.length - 1], nodes = last && last.meta && last.meta.AffectedNodes;
+  if (Array.isArray(nodes) && nodes.some(n => n.CreatedNode && n.CreatedNode.LedgerEntryType === "AccountRoot" && n.CreatedNode.NewFields && n.CreatedNode.NewFields.Account === account)) return;
+  const min = Number(r.result.ledger_index_min);
+  if (r.result.ledger_index_min == null || min <= 32570) return;   // 32570: the oldest ledger there is on Mainnet
+  let t = NaN; try { const l = await client.request({ command: "ledger", ledger_index: min }); if (l.result.validated === true) t = Number(l.result.ledger.close_time); } catch (_) { /* can't date it */ }
+  if (!(t <= since)) throw new Error(`this server's history starts too late to ${what} (fail closed): use a server that keeps at least 60 days`);
+}
+const undated = (x, what) => { if (x.date == null) throw new Error(`a transaction in the history has no date, so it can't be used to ${what} (fail closed)`); };
 /** Has this proposal already been carried out? Looks for its exec memo in the account's history on the ledger. */
 /* Reads the whole history back to `sinceMs` (default: 31 days, the longest a proposal stays valid). If spam makes the
    history too long to read, it throws rather than answering "no" (fail closed). */
@@ -96,7 +108,7 @@ export async function executedOnLedger(client, account, proposalId, o = {}) {
       if (x.Account === account && execMemoOf(x) === proposalId && (!t.meta || t.meta.TransactionResult === "tesSUCCESS")) return true;
       if (x.date != null && x.date < since) return false;
     }
-    marker = r.result.marker; if (!marker) return false;
+    marker = r.result.marker; if (!marker) { await reachesBack(client, account, r, since, "check whether this proposal already ran"); return false; }
   }
   // outside round (Dec 22): past the read limit (strangers can fill any history), the account's own chain is read
   for (const t of await ownNewestOr(client, account, "history too long to check whether this proposal already ran")) {
@@ -125,16 +137,62 @@ export const assetKey = a => typeof a === "string" ? "XRP" : a.mpt_issuance_id ?
 export const amountValue = a => typeof a === "string" ? Number(a) / 1e6 : Number(a.value);
 const has = (set, x) => set instanceof Set ? set.has(x) : Array.isArray(set) && set.includes(x);
 /** Create a proposal. Post { id, ... } on the ledger (e.g. a memo from the treasury or a board member). */
-const proposalIdOf = (ess, reason, disasterDeclaration, createdMs) => sha256Hex([ess, reason, disasterDeclaration || "", createdMs].join("|"));
+const proposalIdOf = (ess, reason, disasterDeclaration, createdMs) => sha256Hex(JSON.stringify(["v2", ess, reason, disasterDeclaration || "", createdMs]));   // round 85: each field is kept apart, so text can't move from one to another
+const realDate = ms => Number.isSafeInteger(ms) && ms > 0;
 export async function createProposal(tx, { reason, disasterDeclaration = null, nowMs = Date.now() }) {
-  if (!reason) throw new Error("every proposal needs a stated reason");
+  if (!readableText(reason)) throw new Error("every proposal needs a stated reason, in plain text (no hidden or text-reversing characters)");
+  if (disasterDeclaration != null && !readableText(disasterDeclaration)) throw new Error("the disaster declaration must be plain text");
+  if (!realDate(nowMs)) throw new Error("a proposal needs a real date (whole milliseconds)");
   const kind = kindOf(tx, disasterDeclaration);
   if (kind === "forbidden") throw new Error(`a ${tx.TransactionType} can never be sent from the treasury`);
   const id = await proposalIdOf(essentials(tx), reason, disasterDeclaration, nowMs);
-  return { id, kind, essentials: essentials(tx), reason, disasterDeclaration, createdMs: nowMs, waitUntilMs: nowMs + WAITS_HOURS[kind] * 3600e3, used: false };
+  const p = { id, kind, essentials: essentials(tx), reason, disasterDeclaration, createdMs: nowMs, waitUntilMs: nowMs + WAITS_HOURS[kind] * 3600e3, used: false };
+  proposalMemo(p);   // too long to publish? better to hear it now than after the board has read it
+  return p;
 }
+/* What the public sees. Until round 85 the memo held only the proposal's id, so during the waiting period anyone could see
+   THAT something was coming but not what: who is paid, how much, or why. Now the memo holds the whole proposal in plain
+   text, and a posting only counts (proposalPostedAt) if its details add up to the id the board voted on.
+   It stays on the ledger for good: keep private people's names and details out of the reason. */
+const MEMO_ROOM = 1000;   // the ledger takes 1,024 bytes of memos in one transaction
+const readableText = t => typeof t === "string" && t.trim().length > 0 && !/[\u0000-\u0009\u000b-\u001f\u007f-\u009f\u061c\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff]/.test(t) && !/[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(t);
+const only = (o, ...keys) => !!o && typeof o === "object" && Object.keys(o).length === keys.length && keys.every(k => Object.prototype.hasOwnProperty.call(o, k));
+/* two long parts are written shorter, and only when they can be turned back exactly: a signer list as "account:weight",
+   and memos as their text instead of hex (which is also what makes them readable) */
+function pack(tx) {
+  const o = { ...tx };
+  if (Array.isArray(o.SignerEntries) && o.SignerEntries.every(e => only(e, "SignerEntry") && only(e.SignerEntry, "Account", "SignerWeight") && Number.isInteger(e.SignerEntry.SignerWeight))) {
+    o.signers = o.SignerEntries.map(e => e.SignerEntry.Account + ":" + e.SignerEntry.SignerWeight); delete o.SignerEntries; }
+  if (Array.isArray(o.Memos) && o.Memos.every(m => { if (!only(m, "Memo") || !only(m.Memo, "MemoData")) return false; try { return xrpl.convertStringToHex(xrpl.convertHexToString(m.Memo.MemoData)) === m.Memo.MemoData; } catch (_) { return false; } })) {
+    o.memos = o.Memos.map(m => xrpl.convertHexToString(m.Memo.MemoData)); delete o.Memos; }
+  return o;
+}
+function unpack(o) {
+  const tx = { ...o };
+  if (Array.isArray(tx.signers)) { tx.SignerEntries = tx.signers.map(s => { const [Account, w] = String(s).split(":"); return { SignerEntry: { Account, SignerWeight: Number(w) } }; }); delete tx.signers; }
+  if (Array.isArray(tx.memos)) { tx.Memos = tx.memos.map(t => ({ Memo: { MemoData: xrpl.convertStringToHex(String(t)) } })); delete tx.memos; }
+  return tx;
+}
+const proposalText = p => JSON.stringify({ t: "gov-proposal", p: p.id, reason: p.reason, ...(p.disasterDeclaration ? { disaster: p.disasterDeclaration } : {}), tx: pack(JSON.parse(p.essentials)), made: p.createdMs });
 /** Post this memo (from the treasury or a board member) to publish a proposal; its ledger time starts the wait. */
-export const proposalMemo = p => [{ Memo: { MemoData: xrpl.convertStringToHex(JSON.stringify({ t: "gov-proposal", p: p.id })) } }];
+export const proposalMemo = p => {
+  const hex = xrpl.convertStringToHex(proposalText(p)), over = hex.length / 2 - MEMO_ROOM;
+  if (over > 0) throw new Error(`this proposal is ${over} bytes too long to publish on the ledger: shorten the reason${Array.isArray(JSON.parse(p.essentials).Memos) ? " or split the change into smaller ones" : ""}`);
+  return [{ Memo: { MemoData: hex } }];
+};
+/** Read a posted proposal from its memo: { id, tx, reason, disasterDeclaration, createdMs, kind }, or null if it isn't one or
+    its details don't add up to its id. Anyone can use this to see exactly what is waiting to happen. */
+export async function readProposal(memo) {
+  try {
+    const data = memo.Memo.MemoData, text = xrpl.convertHexToString(data), m = JSON.parse(text);
+    if (!m || m.t !== "gov-proposal" || !readableText(m.reason) || (m.disaster !== undefined && !readableText(m.disaster)) || !realDate(m.made)) return null;
+    const tx = unpack(m.tx), p = { id: m.p, essentials: essentials(tx), reason: m.reason, disasterDeclaration: m.disaster ?? null, createdMs: m.made };
+    // written exactly the one way this file writes it: no second "reason", no extra note beside the real one
+    if (proposalText(p) !== text || await proposalIdOf(p.essentials, p.reason, p.disasterDeclaration, p.createdMs) !== p.id) return null;
+    return { id: p.id, tx, reason: p.reason, disasterDeclaration: p.disasterDeclaration, createdMs: p.createdMs, kind: kindOf(tx, p.disasterDeclaration) };
+  } catch (_) { return null; }
+}
+const postsProposal = async (x, proposalId) => { const m = memoJson(x.Memos[0]); if (!m || m.t !== "gov-proposal" || m.p !== proposalId) return false; const p = await readProposal(x.Memos[0]); return !!p && p.id === proposalId; };
 /** When was this proposal posted on the ledger? (ms, from the ledger's own close time) — the ONLY trusted clock. */
 /* Reads newest first, back to `sinceMs` (the proposal's creation): old spam in the history can't hide it. */
 export async function proposalPostedAt(client, account, proposalId, o = {}) {
@@ -147,7 +205,7 @@ export async function proposalPostedAt(client, account, proposalId, o = {}) {
       if (sinceMs && x.date != null && x.date < since) return found;
       if (x.Account !== account || !x.Memos) continue;
       if (t.meta && t.meta.TransactionResult && t.meta.TransactionResult !== "tesSUCCESS") continue;
-      try { const m = JSON.parse(xrpl.convertHexToString(x.Memos[0].Memo.MemoData)); if (m.t === "gov-proposal" && m.p === proposalId && x.date != null) found = (x.date + 946684800) * 1000; } catch (_) {}   // keep going: the EARLIEST posting counts
+      try { if (x.date != null && await postsProposal(x, proposalId)) found = (x.date + 946684800) * 1000; } catch (_) {}   // keep going: the EARLIEST posting counts
     }
     marker = r.result.marker; if (!marker) break;
   }
@@ -158,7 +216,7 @@ export async function proposalPostedAt(client, account, proposalId, o = {}) {
       const x = t.tx_json;
       if (sinceMs && x.date != null && x.date < since) return found;
       if (!x.Memos || t.meta.TransactionResult !== "tesSUCCESS") continue;
-      try { const m = JSON.parse(xrpl.convertHexToString(x.Memos[0].Memo.MemoData)); if (m.t === "gov-proposal" && m.p === proposalId && x.date != null) found = (x.date + 946684800) * 1000; } catch (_) { /* not a proposal memo */ }
+      try { if (x.date != null && await postsProposal(x, proposalId)) found = (x.date + 946684800) * 1000; } catch (_) { /* not a proposal memo */ }
     }
   }
   return found;
@@ -194,6 +252,27 @@ export async function votesFromLedger(client, boardAddresses, proposalId) {
 /** A vote is a ledger memo from a board member's own account; this builds it. */
 export const voteMemo = (proposalId, approve) => [{ Memo: { MemoData: xrpl.convertStringToHex(JSON.stringify({ t: "gov-vote", p: proposalId, v: approve ? 1 : 0 })) } }];
 
+/* Seats are people only if different keys control them (round 85): board accounts that share a regular key, or whose
+   regular key is another member's account, are one vote. The vote that came last is kept, so sharing never helps. */
+function onePerKey(votes, keys) {
+  const groups = [];
+  for (const v of votes) {
+    const mine = new Set([v.member, keys && keys[v.member]].filter(Boolean)), hit = groups.filter(g => [...mine].some(k => g.keys.has(k)));
+    const all = { keys: mine, votes: [v] };
+    for (const g of hit) { for (const k of g.keys) all.keys.add(k); all.votes.push(...g.votes); groups.splice(groups.indexOf(g), 1); }
+    groups.push(all);
+  }
+  return groups.map(g => g.votes.reduce((a, b) => ((b.atMs ?? 0) > (a.atMs ?? 0) ? b : a)));
+}
+/** The regular key of each account, from the ledger: { address: key or null }. An account that isn't on the ledger has none. */
+export async function signerKeysFromLedger(client, accounts) {
+  const out = Object.create(null);
+  for (const a of accounts) {
+    try { out[a] = (await client.request({ command: "account_info", account: a, ledger_index: "validated" })).result.account_data.RegularKey || null; }
+    catch (e) { if (!/actNotFound|Account not found/i.test(String(e && e.data && e.data.error) + " " + String(e && e.message))) throw e; out[a] = null; }
+  }
+  return out;
+}
 /** What each gatekeeper service runs on its own. votes: [{ member, proposalId, approve }], board: [addresses]. */
 /* Fail closed: a disaster's short wait applies only if the service has verified the declaration itself.
    alreadyExecuted: pass the result of executedOnLedger() so a used proposal is refused even after a restart. */
@@ -206,6 +285,9 @@ export async function gateCheck(tx, proposal, votes, board, opts = {}) {
   const { nowMs = Date.now(), vetoed = false, disasterVerified = false, alreadyExecuted = false, postedAtMs = null } = opts;
   const reasons = [];
   if (!proposal) return { ok: false, reasons: ["no proposal for this transaction"] };
+  // round 85: with a date that isn't a number every "is it too early?" question below came out "no", so the public wait was skipped
+  if (!realDate(proposal.createdMs)) return { ok: false, reasons: ["the proposal's date isn't a real date"] };
+  if (!Number.isFinite(nowMs) || (postedAtMs != null && !Number.isFinite(postedAtMs))) return { ok: false, reasons: ["the current time and the posting time must be real times"] };
   if (essentials(tx) !== proposal.essentials) reasons.push("transaction doesn't match the approved proposal exactly");
   const realId = await proposalIdOf(essentials(tx), proposal.reason, proposal.disasterDeclaration, proposal.createdMs);
   if (realId !== proposal.id) reasons.push("proposal record was altered (its id doesn't match its contents)");
@@ -227,12 +309,14 @@ export async function gateCheck(tx, proposal, votes, board, opts = {}) {
       // outside review (Dec 24): a vote with no ledger time used to skip both the "cast before it was public" rule and the
       // stay-public period, silently. Now it simply doesn't count (everything else here already failed closed on missing facts)
       if (!Number.isFinite(v.atMs) && !untimedOk) { untimed++; return; }
+      // (or in the same ledger, where the times are equal and the vote may well have come first: round 85)
       // a vote cast before the proposal was public was arranged out of sight: it doesn't count
-      if (v.atMs != null && postedFrom != null && v.atMs < postedFrom) { early++; return; }
+      if (v.atMs != null && postedFrom != null && (v.atMs < postedFrom || v.atMs === postedAtMs)) { early++; return; }
       // two votes from one member at the same moment with nothing to order them: a yes that may have been taken back is not a yes
       const was = latest.get(v.member), tie = was && Number.isFinite(v.atMs) && was.atMs === v.atMs && (v.seq == null || was.seq == null || v.seq === was.seq);
       latest.set(v.member, { yes: v.approve === true && !(tie && !was.yes), atMs: v.atMs, seq: v.seq }); });   // only an explicit yes counts (not "no", 1, or any other truthy value)
-  const yesVotes = [...latest.values()].filter(v => v.yes), yes = yesVotes.length;
+  const yesAll = [...latest].filter(([, v]) => v.yes).map(([member, v]) => ({ ...v, member })), yesVotes = onePerKey(yesAll, opts.signerKeys), yes = yesVotes.length;
+  if (yesAll.length > yes) reasons.push(`${yesAll.length - yes} approval(s) come from accounts that share a key with another approver: accounts one key controls count as one`);
   if (untimed) reasons.push(`${untimed} vote(s) carry no ledger time and don't count`);
   if (early) reasons.push(`${early} vote(s) were cast before the proposal was posted publicly and don't count`);
   if (yes < BOARD_VOTES_NEEDED[kind]) reasons.push(`board approvals ${yes} of ${BOARD_VOTES_NEEDED[kind]} needed`);
@@ -310,7 +394,7 @@ function policyReasons(tx, kind, yes, o) {
         if (!locked && o.strict) r.push("signing a lock needs the last 30 days of locks");
         else if (locked && !((Number(locked[assetKey(tx.Amount)]) || 0) + v <= Lm.maxLock30d * bal)) r.push(`at most ${Lm.maxLock30d * 100}% of holdings can be newly locked in 30 days`);
       }
-      if (tx.CancelAfter != null && tx.FinishAfter != null && tx.CancelAfter > tx.FinishAfter + (Lm.maxCancelGraceDays || 365) * 86400) r.push("cancel date is too far after the unlock date");
+      if (tx.CancelAfter != null && tx.FinishAfter != null && tx.CancelAfter > tx.FinishAfter + Lm.maxCancelGraceDays * 86400) r.push("cancel date is too far after the unlock date");
     }
   }
   if (tx.TransactionType === "TrustSet") {
@@ -365,7 +449,7 @@ function policyReasons(tx, kind, yes, o) {
     const quick = (tx.Flags & 0x00020000) || (tx.Flags & 0x00040000) || (tx.Expiration != null && tx.Expiration <= nowR + 3600);
     if (!quick) r.push("trades must fill now (immediate-or-cancel / fill-or-kill) or expire within an hour, so a stale price can't be filled later");
     const bal = o.spending && o.spending.balances ? Number(o.spending.balances[assetKey(tx.TakerGets)]) : NaN;
-    if (!(amountValue(tx.TakerGets) <= (Lm.maxTradeShare || 0.25) * bal)) r.push(`one trade can move at most ${(Lm.maxTradeShare || 0.25) * 100}% of an asset's holdings`);
+    if (!(amountValue(tx.TakerGets) <= Lm.maxTradeShare * bal)) r.push(`one trade can move at most ${Lm.maxTradeShare * 100}% of an asset's holdings`);
     // many small, slightly-bad trades add up: cap what can be traded away per asset in 30 days
     const traded = o.spending && o.spending.traded30d;
     if (!traded && o.strict) r.push("signing a trade needs the last 30 days of trades");
@@ -434,7 +518,7 @@ export function lockdownIssues(state, gatekeeper, L = GATE_LAYOUT, cfg = {}) {
   const rip = (state.lines || []).filter(l => l.no_ripple !== true);   // a line that doesn't REPORT NoRipple counts as rippling
   if (rip.length) r.push(`${rip.length} trust line(s) without NoRipple: outsiders could ripple funds out through them`);
   if (!state.signerList) r.push("there's no signer list"); else r.push(...signerListIssues(state.signerList, gatekeeper, [], L));
-  r.push(...openObjectIssues(state), ...settingIssues(state, cfg));
+  r.push(...openObjectIssues(state, gatekeeper), ...settingIssues(state, cfg));
   return r;
 }
 /* Account settings left behind at setup (the gate refuses to CHANGE them later, but they could already be set):
@@ -468,13 +552,16 @@ const OPEN = "open: ";
 const SAFE_OBJECTS = new Set(["RippleState", "SignerList", "NFTokenPage", "DirectoryNode", "DepositPreauth", "Delegate", "MPToken", "DID", "Credential", "Oracle"]);
 // types handled case by case above (only some of them are a problem, e.g. a check TO the treasury is fine)
 const OBJECTS_CHECKED_ABOVE = new Set(["PayChannel", "Check", "Escrow", "Offer", "NFTokenOffer", "Ticket"]);
-function openObjectIssues(state) {
+function openObjectIssues(state, gatekeeper) {
   if (!Array.isArray(state.objects)) return [OPEN + "the treasury's open ledger objects weren't read (use readLockdown), so setup time bombs can't be ruled out"];
   const me = state.account, r = [], nowR = Math.floor(Date.now() / 1000) - 946684800;
   for (const o of state.objects) {
     const t = o.LedgerEntryType;
     if (t === "PayChannel" && o.Account === me) r.push(OPEN + `payment channel to ${o.Destination} (claims are signed by key ${String(o.PublicKey).slice(0, 10)}…, not the board): close it`);
     else if (t === "Check" && o.Account === me) r.push(OPEN + `check payable to ${o.Destination}: cancel it`);
+    // a payout escrow the gatekeeper itself signed went through the board and the wait: it isn't a leftover (round 85:
+    // it used to stop every other payment until it was finished)
+    else if (t === "Escrow" && o.Account === me && o.Destination !== me && gatekeeper && (o.createdSigners || []).includes(gatekeeper)) continue;
     else if (t === "Escrow" && o.Account === me && o.Destination !== me) r.push(OPEN + `escrow paying ${o.Destination}: cancel it if it can be cancelled`);
     else if (t === "Offer" && o.Account === me && !(o.Expiration && o.Expiration <= nowR + 3600)) r.push(OPEN + "a standing DEX offer that anyone can fill later: cancel it");
     else if (t === "NFTokenOffer" && o.Owner === me && ((o.Flags || 0) & 1)) r.push(OPEN + `an NFT sell offer${o.Destination ? " for " + o.Destination : ""}: cancel it`);
@@ -496,9 +583,14 @@ export async function readLockdown(client, account) {
   catch (e) { if (!/\binvalidParams\b|Invalid field 'type'/.test(e.message)) throw e; }
   const lines = []; let marker;
   for (let i = 0; i < 20; i++) { const l = await client.request({ command: "account_lines", account, limit: 400, marker, ledger_index: "validated" }); lines.push(...(l.result.lines || [])); marker = l.result.marker; if (!marker) break; }
+  if (marker) throw new Error("too many trust lines on the treasury to check them all (fail closed)");
   const objects = []; marker = undefined;
   for (let i = 0; i < 20; i++) { const o = await client.request({ command: "account_objects", account, limit: 400, marker, ledger_index: "validated" }); objects.push(...(o.result.account_objects || [])); marker = o.result.marker; if (!marker) break; }
   if (marker) throw new Error("too many open ledger objects on the treasury to check them all (fail closed)");
+  for (const o of objects) if (o.LedgerEntryType === "Escrow" && o.Account === account && o.Destination !== account && o.PreviousTxnID) {
+    const t = (await client.request({ command: "tx", transaction: o.PreviousTxnID })).result, x = t.tx_json || t;
+    if (t.validated === true && x.TransactionType === "EscrowCreate" && x.Account === account) o.createdSigners = (x.Signers || []).map(e => e.Signer.Account);
+  }
   let domain = ""; try { domain = d.Domain ? xrpl.convertHexToString(d.Domain) : ""; } catch (_) { domain = "(unreadable)"; }
   return { account, flags: d.Flags || 0, regularKey: d.RegularKey || null, signerList: lists[0] || null, delegates, lines, objects, domain, nftMinter: d.NFTokenMinter || null };
 }
@@ -522,9 +614,10 @@ export async function lapsedMembers(client, board, treasury, nowMs = Date.now(),
         if (x.date != null && x.date < since) { proven = true; break; }
         if (x.Account !== m || (t.meta && t.meta.TransactionResult !== "tesSUCCESS")) continue;
         if ((x.Memos || []).some(mm => { const j = memoJson(mm); return j && j.t === "board-alive" && j.for === treasury; })) { alive = true; break; } }
-      marker = r.result.marker; if (!marker) proven = true;
+      // a history that ends without reaching back far enough proves nothing: the member counts as present (round 85)
+      marker = r.result.marker; if (!marker) { try { if (!alive && !proven) await reachesBack(client, m, r, since, "show a member's silence"); proven = true; } catch (_) { break; } }
     }
-    if (!alive && !proven) {
+    if (!alive && !proven && marker) {
       // outside round (Dec 22): past the read limit, the member's own chain shows whether it sent a heartbeat (before,
       // a filled history kept a member counted as present for ever, so no lapsed member could be replaced). If the
       // chain can't be read either, the member still counts as present (spam can't fake an absence)
@@ -596,7 +689,8 @@ export async function recipientsFromLedger(client, treasury, { nowMs = Date.now(
     }
   }
   const out = new Map();   // address -> effective time
-  for (const e of events.sort((a, b) => a.at - b.at)) { for (const a of e.add) out.set(a, e.at + coolDays * 86400e3); for (const a of e.remove) out.delete(a); }
+  // the history comes newest first: turned round before sorting, so changes inside one ledger keep the order they ran in (round 85)
+  for (const e of events.reverse().sort((a, b) => a.at - b.at)) { for (const a of e.add) out.set(a, e.at + coolDays * 86400e3); for (const a of e.remove) out.delete(a); }
   return new Set([...out].filter(([, at]) => at <= nowMs).map(([a]) => a));
 }
 /** What the treasury offered away in trades in the last `days`, per asset (an upper bound: the full offer counts). */
@@ -606,18 +700,19 @@ export async function tradedFromLedger(client, account, days = 30, nowMs = Date.
   for (let i = 0; i < pages; i++) {
     const r = await client.request({ command: "account_tx", account, limit: 200, marker });
     for (const t of r.result.transactions || []) {
-      const x = t.tx_json || t.tx, m = t.meta || {}; if (!x || x.date == null) continue;
+      const x = t.tx_json || t.tx, m = t.meta || {}; if (!x) continue;
+      if (x.Account === account) undated(x, "total what left the treasury"); else if (x.date == null) continue;
       if (x.date < since) return out;
       if (x.Account !== account || (m.TransactionResult && m.TransactionResult !== "tesSUCCESS")) continue;
       const a = what === "lock" ? (x.TransactionType === "EscrowCreate" && x.Destination === account ? x.Amount : null) : (x.TransactionType === "OfferCreate" ? x.TakerGets : null);
       if (a == null) continue; const k = assetKey(a); out[k] = (out[k] || 0) + amountValue(a);
     }
-    marker = r.result.marker; if (!marker) return out;
+    marker = r.result.marker; if (!marker) { await reachesBack(client, account, r, since, `total the last ${days} days`); return out; }
   }
   // outside round (Dec 22): past the read limit (strangers can fill any history), the account's own chain is read
   const out2 = Object.create(null);
   for (const t of await ownNewestOr(client, account, "history too long to total the last " + days + " days of trades")) {
-    const x = t.tx_json; if (x.date == null) continue;
+    const x = t.tx_json; undated(x, "total what left the treasury");
     if (x.date < since) return out2;
     if (t.meta.TransactionResult !== "tesSUCCESS") continue;
     const a = what === "lock" ? (x.TransactionType === "EscrowCreate" && x.Destination === account ? x.Amount : null) : (x.TransactionType === "OfferCreate" ? x.TakerGets : null);
@@ -631,19 +726,20 @@ export async function outflowFromLedger(client, account, days = 30, nowMs = Date
   for (let i = 0; i < pages; i++) {
     const r = await client.request({ command: "account_tx", account, limit: 200, marker });
     for (const t of r.result.transactions || []) {
-      const x = t.tx_json || t.tx, m = t.meta || {}; if (!x || x.Account !== account || x.date == null) continue;
+      const x = t.tx_json || t.tx, m = t.meta || {}; if (!x || x.Account !== account) continue;
+      undated(x, "total what left the treasury");
       if (x.date < since) return out;
       if (m.TransactionResult && m.TransactionResult !== "tesSUCCESS") continue;
       const outflow = x.TransactionType === "Payment" && x.Destination !== account ? (m.delivered_amount || x.Amount || x.DeliverMax)
         : x.TransactionType === "EscrowCreate" && x.Destination !== account ? x.Amount : null;
       if (outflow && outflow !== "unavailable") { const k = assetKey(outflow); out[k] = (out[k] || 0) + amountValue(outflow); }
     }
-    marker = r.result.marker; if (!marker) return out;
+    marker = r.result.marker; if (!marker) { await reachesBack(client, account, r, since, `total the last ${days} days`); return out; }
   }
   // outside round (Dec 22): past the read limit (strangers can fill any history), the account's own chain is read
   const out2 = Object.create(null);
   for (const t of await ownNewestOr(client, account, "history too long to total the last " + days + " days of outflows")) {
-    const x = t.tx_json, m = t.meta; if (x.date == null) continue;
+    const x = t.tx_json, m = t.meta; undated(x, "total what left the treasury");
     if (x.date < since) return out2;
     if (m.TransactionResult !== "tesSUCCESS") continue;
     const outflow = x.TransactionType === "Payment" && x.Destination !== account ? (m.delivered_amount || x.Amount || x.DeliverMax)
@@ -859,7 +955,7 @@ export class GateService {
     let postedAtMs = null;
     for (const a of [tr, ...board]) { const t = await proposalPostedAt(c, a, proposal.id, { sinceMs: proposal.createdMs }); if (t != null && (postedAtMs == null || t < postedAtMs)) postedAtMs = t; }
     const spending = { balances: await readHoldings(c, tr), spent30d: await outflowFromLedger(c, tr, 30, nowMs), traded30d: await tradedFromLedger(c, tr, 30, nowMs), locked30d: await tradedFromLedger(c, tr, 30, nowMs, 500, "lock"), recipients: await recipientsFromLedger(c, tr, { nowMs }) };
-    return { board, votes, opts: { treasury: tr, nowMs, currentLedger, postedAtMs, spending, lockdown: await readLockdown(c, tr), lastSignerChangeMs: await lastSignerChange(c, tr), lapsedMembers: await lapsedMembers(c, board, tr, nowMs), officialDomain: this.officialDomain, allowedPreauth: this.allowedPreauth || [],
+    return { board, votes, opts: { signerKeys: await signerKeysFromLedger(c, board), treasury: tr, nowMs, currentLedger, postedAtMs, spending, lockdown: await readLockdown(c, tr), lastSignerChangeMs: await lastSignerChange(c, tr), lapsedMembers: await lapsedMembers(c, board, tr, nowMs), officialDomain: this.officialDomain, allowedPreauth: this.allowedPreauth || [],
       sharedFunders: this.sharedFunders || [], funders: prepared && prepared.TransactionType === "SignerListSet"
         ? await fundersFromLedger(c, [...new Set([...(prepared.SignerEntries || []), ...((await readLockdown(c, tr)).signerList || {}).SignerEntries || []].map(e => e.SignerEntry.Account))]) : undefined,
       alreadyExecuted: await executedOnLedger(c, tr, proposal.id, { sinceMs: Math.min(proposal.createdMs, nowMs) - 86400e3 }),
@@ -958,12 +1054,16 @@ function* groups(arr, k, s = 0, pick = []) { if (pick.length === k) { yield pick
    "tefMAX_LEDGER" once the transaction's last ledger has passed without it; throws (unknownOutcome) if neither can
    be established, with the hash to look up. */
 async function finalOutcome(client, hash, lastLedger, { tries = 40, waitMs = 1000 } = {}) {
-  const look = async () => { try { const t = await client.request({ command: "tx", transaction: hash });
-    if (t && t.result && t.result.validated === true && t.result.meta && typeof t.result.meta.TransactionResult === "string") return t.result.meta.TransactionResult; } catch (_) {} return null; };
+  // the search is limited to the ledgers it can be in, so the server says whether it has them all: if it has dropped
+  // some, "not found" is not an answer (round 85)
+  let gap = false;
+  const range = Number.isSafeInteger(lastLedger) ? { min_ledger: Math.max(1, lastLedger - SPEND_LIMITS.maxLedgerWindow - 20), max_ledger: lastLedger } : {};
+  const look = async () => { gap = false; try { const t = await client.request({ command: "tx", transaction: hash, ...range });
+    if (t && t.result && t.result.validated === true && t.result.meta && typeof t.result.meta.TransactionResult === "string") return t.result.meta.TransactionResult; } catch (x) { gap = !!(x && x.data && x.data.searched_all === false); } return null; };
   for (let i = 0; i < tries; i++) {
     const code = await look(); if (code) return code;
     try { const l = await client.request({ command: "ledger", ledger_index: "validated" }), idx = Number(l.result.ledger_index ?? (l.result.ledger && l.result.ledger.ledger_index));
-      if (l.result.validated === true && Number.isSafeInteger(lastLedger) && Number.isSafeInteger(idx) && idx > lastLedger) return (await look()) || "tefMAX_LEDGER"; } catch (_) {}
+      if (l.result.validated === true && Number.isSafeInteger(lastLedger) && Number.isSafeInteger(idx) && idx > lastLedger) { const late = await look(); if (late) return late; if (!gap) return "tefMAX_LEDGER"; } } catch (_) {}
     await new Promise(r => setTimeout(r, waitMs));
   }
   const e = new Error(`submitted but not yet validated: ${hash} (it may or may not have gone through: look it up before retrying)`); e.unknownOutcome = true; e.hash = hash; throw e;
@@ -1000,7 +1100,10 @@ export async function submitGated(client, tx, boardWallets, services, gate, ctx)
   const blob = xrpl.multisign([...boardWallets.map(w => w.sign(prepared, true).tx_blob), xrpl.encode({ ...prepared, Signers: [{ Signer: signer }] })]);
   // "ok" means a validated ledger shows the release succeeded, never just that a server accepted it for later
   const hash = xrpl.hashes.hashSignedTx(blob);
-  const r = await client.submit(blob), first = r && r.result && r.result.engine_result;
+  // the caller can save this before anything is sent: { hash, blob, lastLedger } (round 85)
+  if (ctx.onSigned) await ctx.onSigned({ hash, blob, lastLedger: prepared.LastLedgerSequence });
+  // a dropped connection says nothing about the release: its real outcome is looked up like any other
+  let first = null; try { const r = await client.submit(blob); first = r && r.result && r.result.engine_result; } catch (_) { /* looked up below */ }
   if (refusedForGood(first)) return { ok: false, refused: first };
   const code = await finalOutcome(client, hash, prepared.LastLedgerSequence, ctx.confirm);
   return code === "tesSUCCESS" ? { ok: true, hash, validated: true } : { ok: false, refused: code, hash };

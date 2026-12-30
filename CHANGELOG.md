@@ -2,6 +2,33 @@
 
 Every fix here was found by a round of deliberate attacks against the code, run after the previous round's fixes. Holes are listed only after they're fixed, and each fix comes with a test that proves it.
 
+## Round 85 (December 2026): five AIs read the vote gate side by side
+
+20 attacks on the gate; 19 got through before the fixes, all are blocked now, with 10 honest checks beside them. 12 more on the new public notice.
+
+**Behaviour changes to know about**
+
+- **Proposal ids are different** (version 2: every field is kept apart, so two proposals can't share an id). Votes on proposals opened before this don't carry over.
+- **A vote in the same ledger as the proposal doesn't count.** Nobody can show it came after.
+- **Two seats that share a signing key count as one yes.** Pass `signerKeysFromLedger` so the gate can see the keys.
+- **A history that was cut off, or lines that weren't all read, means no.** The gate used to decide on what it had.
+
+**Also fixed**
+
+- A date that isn't a real date switched off the waiting period. It is refused.
+- A limit of zero was read as "no limit". It means zero.
+- A payout escrow the gatekeeper itself had signed blocked later payouts. It doesn't any more.
+- A dropped connection after sending could lead to paying twice. The sender now looks the payment up by its hash until its last ledger has passed, and hands over the signed payment first (`onSigned`).
+
+**The public can now read what is proposed**
+
+The memo that starts the waiting period used to hold only the proposal's id. Anyone could see that something was coming, but not who would be paid, how much, or why, so the wait didn't give people much to object to. Now:
+
+- The memo holds the whole proposal in plain text. `readProposal(memo)` reads one back and checks it.
+- The clock starts only if the posted details add up to the id the board votes on. A bare id, another payee, a nicer reason, a second "reason" or an extra note doesn't count as posted (12 attacks blocked, 4 honest checks).
+- A proposal too long for the ledger's memo space is refused when it's created, and so is a reason with hidden or text-reversing characters.
+- **It stays on the ledger for good.** Keep private people's names and details out of the reason.
+
 ## Round 84 (December 2026): the first outside review by a second AI
 
 A second AI (not the one that wrote this code) was given the add-ons cold and asked to break them. It read the code, wrote its own attacks, ran them, and then switched checks off one at a time to see whether the tests noticed. **Its attacks got through in every add-on it tried** (21 in the first three, with full reports; more in the next three, from its summaries). None moved money on its own (the ledger refused the malformed ones, and other layers stood behind the rest), but each was a place where a check said yes without the facts. All are fixed, and each is now a test that fails on the old code.

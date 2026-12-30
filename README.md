@@ -30,7 +30,8 @@ The biggest crypto thefts weren't clever math; they were a handful of keys, or t
 ```js
 import * as gate from "./blocks/governance-gate.js";
 
-// 1. A board member proposes; the proposal goes on the ledger as a memo
+// 1. A board member proposes. gate.proposalMemo(proposal) puts who is paid, how much and why on the ledger in plain text,
+//    for good (so no private details in the reason). gate.readProposal(memo) lets anyone read it back and check it
 const proposal = await gate.createProposal(tx, { reason: "Pay the well contractor, milestone 2" });
 // 2. Board members vote on the ledger; 3. the waiting period passes;
 // 4. each gatekeeper service checks everything itself before it co-signs:
@@ -42,7 +43,7 @@ Set up a treasury with `gateSignerList()` and check it with `readLockdown()` + `
 
 ## How it's been tested
 
-`npm test` runs this add-on's own share of the attack rounds: **393 attacks, all blocked**, and 92 checks that honest use still works. Among them:
+`npm test` runs this add-on's own share of the attack rounds: **425 attacks, all blocked**, and 106 checks that honest use still works. Among them:
 
 - Draining attempts and copies of real incidents.
 - Random-input stress tests.

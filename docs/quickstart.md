@@ -36,7 +36,7 @@ Step 3 is the point of the design. The signing weights are set so the board can 
 
 Read these before you take the quickstart as proof of anything.
 
-- **The wait is back-dated.** Step 6 creates a proposal dated 80 hours ago so you don't wait three days. In real use the clock starts at the ledger's own timestamp on the posted proposal (`proposalMemo`, `proposalPostedAt`), which nobody can back-date.
+- **The wait is back-dated.** Step 6 creates a proposal dated 80 hours ago so you don't wait three days. In real use the clock starts at the ledger's own timestamp on the posted proposal (`proposalMemo`, `proposalPostedAt`), which nobody can back-date. That posting shows the payee, the amount and the reason in plain text; one that shows only an id, or details that don't match it, doesn't start the clock.
 - **The votes are handed over.** In real use each board member posts a vote from their own wallet (`voteMemo`) and the gatekeeper reads them from the ledger (`votesFromLedger`).
 - **The gatekeeper runs in one process.** In real use its three services run on three machines run by different people, and each one reads the treasury's state from the ledger itself. The quickstart passes `trustCaller: TESTS_ONLY`, which tells them to trust what the script hands them. Never use that flag outside a test.
 
