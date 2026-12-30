@@ -16,7 +16,7 @@ const LIB = last => `The latest ledger sequence ${last + 1} is greater than the 
 /* a pretend server: submitAndWait throws `says`; the validated ledger holds what really happened */
 function server({ says, landed = null, ledger = 100, last = 99, lateBy = 0, half = false }) {
   let looks = 0; const sent = [];
-  return { sent, autofill: async t => ({ ...t, Fee: "12", Sequence: 7, LastLedgerSequence: last }),
+  return { sent, pause: async () => { ledger += 20; }, autofill: async t => ({ ...t, Fee: "12", Sequence: 7, LastLedgerSequence: last }),
     submitAndWait: async blob => { sent.push(blob); throw new Error(typeof says === "function" ? says() : says); },
     request: async q => {
       if (q.command === "tx") { looks++; if (!landed || looks <= lateBy) { const e = new Error("txnNotFound"); e.data = { error: "txnNotFound" }; throw e; }
@@ -40,6 +40,7 @@ await attack("wording", "The lookup answers with a result that isn't from a vali
 await attack("wording", "The ledger question can't be answered at all (server down): read as never applied", async () => { const c = server({ says: LIB(99) }); c.request = async () => { throw new Error("NotConnectedError"); }; const r = await outcome(c); return r.ok || !r.e.unknownOutcome; });
 
 /* ---- honest use ---- */
+await attack("wording", "The server sends it on and then calls it malformed (tem): reported as never applied, and so sent again", async () => !(await outcome(server({ says: "temMALFORMED", ledger: 90, landed: "tesSUCCESS", lateBy: 1 }))).ok);
 await control("A malformed transaction (tem) is a plain refusal: never applied, nothing to look up", async () => { const r = await outcome(server({ says: "Transaction failed, temBAD_FEE: bad fee", ledger: 90 })); return !r.ok && r.e.notApplied === true && !r.e.unknownOutcome; });
 await control("Not on the ledger and its last ledger has passed: a definite \"never applied\", safe to send a new one", async () => { const r = await outcome(server({ says: LIB(99) })); return !r.ok && r.e.notApplied === true && !r.e.unknownOutcome; });
 await control("A dropped connection is an unknown outcome with the hash to look up", async () => { const r = await outcome(server({ says: "WebSocket closed", ledger: 90 })); return !r.ok && r.e.unknownOutcome === true && /^[0-9A-F]{64}$/.test(r.e.hash); });

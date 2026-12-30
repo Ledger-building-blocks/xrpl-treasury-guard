@@ -43,7 +43,7 @@ Set up a treasury with `gateSignerList()` and check it with `readLockdown()` + `
 
 ## How it's been tested
 
-`npm test` runs this add-on's own share of the attack rounds: **425 attacks, all blocked**, and 106 checks that honest use still works. Among them:
+`npm test` runs this add-on's own share of the attack rounds: **426 attacks, all blocked**, and 106 checks that honest use still works. Among them:
 
 - Draining attempts and copies of real incidents.
 - Random-input stress tests.

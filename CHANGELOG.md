@@ -20,6 +20,10 @@ Every fix here was found by a round of deliberate attacks against the code, run 
 - A payout escrow the gatekeeper itself had signed blocked later payouts. It doesn't any more.
 - A dropped connection after sending could lead to paying twice. The sender now looks the payment up by its hash until its last ledger has passed, and hands over the signed payment first (`onSigned`).
 
+**Sending**
+
+- **"Refused" is one server's word.** A server could pass a payment on and then answer that it was malformed. That was read as "never sent", so it could be sent again. And when the look-up afterwards failed, that counted as "not there". Now the ledger itself is waited for (about a minute) until the transaction is found or can no longer land.
+
 **The public can now read what is proposed**
 
 The memo that starts the waiting period used to hold only the proposal's id. Anyone could see that something was coming, but not who would be paid, how much, or why, so the wait didn't give people much to object to. Now:
